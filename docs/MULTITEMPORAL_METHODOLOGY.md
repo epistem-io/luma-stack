@@ -73,25 +73,25 @@ All sensors are cloud-masked and standardized to consistent semantic band names 
 - **Landsat 1–3 MSS (`L1_RAW`–`L3_RAW`):** `NIR2 → NIR` aliasing and common-band intersection when paired with later sensors.
 
 ### 2.2 Physical Harmonization (`data_acquisition.py` & `imagery_correction.py`)
-Because Model Transfer relies on spectral signatures remaining physically comparable across sensors and years, three physical corrections are provided:
+Because Model Transfer relies on spectral signatures remaining physically comparable across sensors and years, three per-scene physical corrections are applied in textbook NASA HLS / Poortinga order (**BRDF $\rightarrow$ SCSc Topographic $\rightarrow$ Cross-Sensor Bandpass RMA**) prior to compositing:
 
-1. **Cross-Sensor Bandpass (RSR) Harmonization — Roy et al. (2016) (ON by default, `harmonize_landsat=True`):**  
-   Landsat 8/9 OLI uses narrower spectral bandpasses (notably in `NIR`) than Landsat 4/5 TM and Landsat 7 ETM+. `Reflectance_Data.apply_brdf_harmonization()` transforms `L4_SR`, `L5_SR`, and `L7_SR` reflectance into Landsat 8/9 OLI space using Roy et al. (2016) Table 2 OLS coefficients (`OLI = slope × TM/ETM+ + intercept`):
+1. **BRDF View/Sun Geometry Normalization — Roy, Zhang, et al. (2016) (`BRDF_Correction`, opt-in `apply_brdf=True`):**  
+   Normalizes Landsat 4–9 (`DEFAULT_OPTICAL_BANDS`, $\pm 7.5^\circ$ swath) and all 10 Sentinel-2 bands (`S2_OPTICAL_BANDS`, $\pm 10.3^\circ$ swath) to Nadir BRDF-Adjusted Reflectance (NBAR) using the MODIS RossThick–LiSparse-Reciprocal (RTLSR) $c$-factor ratio ($\rho_{\text{NBAR}} = \rho_{\text{obs}} \cdot \text{pred}_0 / \text{pred}$, where $\text{pred} = f_{\text{iso}} + f_{\text{vol}} K_{\text{vol}} + f_{\text{geo}} K_{\text{geo}}$ with $h/b=2, b/r=1$). Extracts actual tilted scene corners from `image.geometry()`, replaces expensive `FeatureCollection.distance(1e6)` rasterization with analytical cosine-latitude weighted point-to-line distances, vectorizes all bands in a single pass, and normalizes solar zenith to the NASA HLS / Zhang et al. (2016) latitude-dependent target angle (`normalize_sun_zenith=True`). Automatically skipped for HLS (already NBAR).
 
-   | Band | Slope | Intercept |
-   | :--- | :---: | :---: |
-   | `BLUE` | `0.9747` | `+0.0003` |
-   | `GREEN` | `0.9822` | `+0.0033` |
-   | `RED` | `0.9739` | `+0.0005` |
-   | `NIR` | `1.0113` | `+0.0019` |
-   | `SWIR1` | `1.0071` | `+0.0040` |
-   | `SWIR2` | `1.0106` | `+0.0052` |
-
-2. **BRDF View/Sun Geometry Normalization (`BRDF_Correction`, opt-in `apply_brdf=True`):**  
-   Normalizes Landsat 4–9 (`DEFAULT_OPTICAL_BANDS`) and all 10 Sentinel-2 bands (`S2_OPTICAL_BANDS`) to nadir-viewing geometry using the Ross-Thick volumetric kernel and Poortinga et al. (2018) c-factor ratios (`pred0 / pred`). Automatically skipped for HLS (already NBAR).
-
-3. **Topographic SCSc Illumination Correction (`Topographic_Correction`, opt-in `apply_topo_correction=True`):**  
+2. **Topographic SCSc Illumination Correction (`Topographic_Correction`, opt-in `apply_topo_correction=False` by default):**  
    Applies Sun-Canopy-Sensor with empirical c-correction (Soenen et al., 2005) on slopes $\ge 5^\circ$ using NASADEM (or a custom `dem`). For Sentinel-2, all 10 optical bands (`S2_OPTICAL_BANDS`, including `RED_EDGE1`–`4`) are corrected together so Red-Edge vegetation indices (`NDRE`, `IRECI`, `CIRE`) do not mix terrain-corrected `RED`/`NIR` with uncorrected Red-Edge bands.
+
+3. **Cross-Sensor Bandpass (SRF) Harmonization — Roy, Kovalskyy, et al. (2016) (ON by default, `harmonize_landsat=True`):**  
+   Landsat 8/9 OLI uses narrower spectral bandpasses (notably in `NIR`) than Landsat 4/5 TM and Landsat 7 ETM+. `Reflectance_Data.apply_landsat_harmonization()` transforms `L4_SR`, `L5_SR`, and `L7_SR` reflectance into Landsat 8/9 OLI space using **Roy et al. (2016, *RSE* 185, Table 2) Reduced Major Axis (RMA)** coefficients (`OLI = slope × TM/ETM+ + intercept`). RMA (Type II regression) is used instead of Table 2 OLS to avoid OLS attenuation bias and preserve reflectance variance and vegetation-index contrast across dark and bright targets:
+
+   | Band | RMA Slope | RMA Intercept |
+   | :--- | :---: | :---: |
+   | `BLUE` | `0.9785` | `-0.0095` |
+   | `GREEN` | `0.9542` | `-0.0016` |
+   | `RED` | `0.9825` | `-0.0022` |
+   | `NIR` | `1.0073` | `-0.0021` |
+   | `SWIR1` | `1.0171` | `-0.0030` |
+   | `SWIR2` | `0.9949` | `+0.0029` |
 
 ### 2.3 Standard Median Compositing & Relative Radiometric Normalization
 The **default fast path** (`temporal_segmentation=False`) builds a yearly (or custom seasonal `MM-DD`) median composite for each requested period, intersects `common_bands`, and offers three relative radiometric matching modes via `radiometric_matching` (`'cdf'`, `'pif'`, or `'none'`):
@@ -181,7 +181,11 @@ Directly applies explicit `(from_id, to_id) -> target_id` transition rules (or s
 
 ## 7. Key Scientific References
 
-- **Roy, D. P., et al. (2016).** Characterization of Landsat-7 to Landsat-8 reflective wavelength and normalized difference vegetation index continuity. *Remote Sensing of Environment*, 185, 57–70.
+- **Roy, D. P., Zhang, H. K., Ju, J., Gomez-Dans, J. L., Lewis, P. E., Schaaf, C. B., Sun, Q., Li, J., Huang, H., & Kovalskyy, V. (2016).** A general method to normalize Landsat reflectance data to nadir BRDF adjusted reflectance. *Remote Sensing of Environment*, 176, 255–271. https://doi.org/10.1016/j.rse.2016.01.023
+- **Roy, D. P., Kovalskyy, V., Zhang, H. K., Vermote, E. F., Yan, L., Kumar, S. S., & Egorov, A. (2016).** Characterization of Landsat-7 to Landsat-8 reflective wavelength and normalized difference vegetation index continuity. *Remote Sensing of Environment*, 185, 57–70. https://doi.org/10.1016/j.rse.2015.12.024
+- **Roy, D. P., Li, J., Zhang, H. K., Yan, L., Huang, H., & Li, Z. (2017).** Examination of Sentinel-2A multi-spectral instrument (MSI) reflectance anisotropy and the suitability of a general method to normalize MSI reflectance to nadir BRDF adjusted reflectance. *Remote Sensing of Environment*, 198, 453–470.
+- **Lucht, W., Schaaf, C. B., & Strahler, A. H. (2000).** An algorithm for the retrieval of albedo from space using semiempirical BRDF models. *IEEE TGRS*, 38(2), 977–998.
+- **Zhang, H. K., Roy, D. P., & Kovalskyy, V. (2016).** Optimal solar geometry definition for global long-term Landsat time-series bidirectional reflectance normalization. *IEEE TGRS*, 54(3), 1410–1418.
 - **Poortinga, A., et al. (2018).** An operational before-after-control-impact (BACI) designed platform for vegetation monitoring at planetary scale. *Remote Sensing*, 10(5), 760.
 - **Soenen, S. A., Peddle, D. R., & Coburn, C. A. (2005).** SCSc: A modified Sun-Canopy-Sensor topographic correction in forested terrain. *IEEE TGRS*, 43(9), 2148–2159.
 - **Kennedy, R. E., Yang, Z., & Cohen, W. B. (2010).** Detecting trends in forest disturbance and recovery using yearly Landsat time series: 1. LandTrendr — Temporal segmentation algorithms. *Remote Sensing of Environment*, 114(12), 2897–2910.

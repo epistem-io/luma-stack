@@ -1,6 +1,5 @@
 <!------------------------------------------------------------------------------------
-    This document serves as a tags for connecting Quarto Technical Documentation with python codes 
-    in this project
+    This document serves as repository map for Luma stack
 ------------------------------------------------------------------------------------->
 
 ```text
@@ -9,7 +8,6 @@ luma-stack/
 ├── Dockerfile                           # Docker configuration for reproducible environments
 ├── .dockerignore
 ├── .gitignore
-├── LICENSE
 ├── README.md                            # Project overview, setup guide, and references
 │
 ├── src/luma_ge/                         # Core Luma Geospatial Engine Python package
