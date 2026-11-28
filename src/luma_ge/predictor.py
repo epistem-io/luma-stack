@@ -239,9 +239,7 @@ class terrain_calculator:
             return None
     def get_landform(self, aoi: ee.Geometry, landform_source: str = "ALOS") -> ee.Image:
         """
-        Retrieve global landform classification data.
-
-        Landform data describes the shape and structure of the terrain surface
+        Retrieve global landform classification data. Landform data describes the shape and structure of the terrain surface
         (e.g. peak, ridge, slope, valley, plain) derived from DEM analysis.
 
         Parameters
@@ -314,17 +312,16 @@ class terrain_calculator:
             return None
 
 #=================================== Sensor Identification & Predictor Catalog ===================================
+#core methods: detect sensor family for predictor calculation
 class sensor_detector:
     """
     Utility for detecting satellite sensor family and resolving sensor-specific band mappings.
-
     Supported sensor families:
     - 'LANDSAT': Landsat 4, 5, 7, 8, 9 (and legacy MSS 1-3)
     - 'SENTINEL': Sentinel-2 MSI (S2A, S2B, Harmonized)
     - 'UNKNOWN': Unrecognized sensor family
     """
-
-    # Semantic band name to spyndex parameter abbreviations
+    #map Luma band names to awesome spectral index library parameter abbreviations
     BAND_TO_SPYNDEX = {
         "BLUE": "B",
         "GREEN": "G",
@@ -366,8 +363,9 @@ class sensor_detector:
         "RE4": "RED_EDGE4",
         "T": "THERMAL",
     }
-
+    #sentinel 2 sensor indicated by Red Edge
     SENTINEL_INDICATOR_BANDS = {"RED_EDGE1", "RED_EDGE2", "RED_EDGE3", "RED_EDGE4", "B5", "B6", "B7", "B8A"}
+    #landsat sensor indicated by thermal
     LANDSAT_INDICATOR_BANDS = {"THERMAL", "ST_B10", "SR_B1", "AEROSOL", "B6_VCID_2", "QA_PIXEL", "NIR1", "NIR2"}
 
     @classmethod
@@ -396,6 +394,7 @@ class sensor_detector:
         return "UNKNOWN"
 
     @classmethod
+    #function to detec sensor category based on band names
     def detect_sensor_from_bands(cls, band_names: List[str]) -> str:
         """
         Detect sensor family from a list of band names.
@@ -478,7 +477,7 @@ class predictor_catalog:
     including spectral indices, topography, radar backscatter, and distance based metrics.
     """
     PREDICTORS = {
-        # --- Vegetation Indices ---
+        #Vegetation based spectral Indesx
         "NDVI": {
             "name": "NDVI",
             "category": "Vegetasi",
@@ -554,7 +553,7 @@ class predictor_catalog:
             "description": "Chlorophyll variation without red-edge requirement",
         },
 
-        # --- Water Indices ---
+        #Water based spectral Index
         "MNDWI": {
             "name": "MNDWI",
             "category": "Air & Kelembaban",
@@ -601,7 +600,7 @@ class predictor_catalog:
             "description": "Multi-band augmented water extraction",
         },
 
-        # --- Build-up and Bare Soil ---
+        #Bare soil and build up index
         "NDBI": {
             "name": "NDBI",
             "category": "Tanah dan Lahan Terbangun",
@@ -649,7 +648,7 @@ class predictor_catalog:
             "sensor_note": "Requires Landsat Thermal band (not available on Sentinel-2)",
         },
 
-        # --- Topography ---
+        #Topographical Data
         "Elevation": {
             "name": "Elevation",
             "category": "Topografi",
@@ -683,7 +682,7 @@ class predictor_catalog:
             "description": "Discrete landform morphological classes (ALOS / SRTM)",
         },
 
-        # --- Radar Polarization ---
+        #Radar Polarization
         "VV": {
             "name": "VV",
             "category": "Polarisasi Radar",
@@ -744,7 +743,7 @@ class predictor_catalog:
             "description": "ALOS PALSAR cross-polarization ratio (HH - HV in dB)",
             "sensor_note": "Available when Landsat workflow is selected (2007-2010, 2015-2024)",
         },
-        # --- Distance & Accessibility Predictors ---
+        #Distance from features
         "dist_roads": {
             "name": "dist_roads",
             "category": "Jarak & Aksesibilitas",
@@ -2482,7 +2481,7 @@ class PredictorCalculation:
             return {
                 "status": "error",
                 "error": str(e),
-                "timestamp": datetime.datetime.now().isoformat()
+                "timestamp": datetime.datetime.now().isoformat() # type: ignore
             }
     def compute_multitemporal_predictors(
         self,
@@ -2492,6 +2491,7 @@ class PredictorCalculation:
         collections_by_period: Optional[Dict[str, Any]] = None,
         common_bands: Optional[List[str]] = None,
         histogram_matched: bool = False,
+        radiometric_matching: Optional[str] = None,
         mode: str = 'model_transfer',
         dem_source: str = 'NASADEM',
         period_order: Optional[List[str]] = None,
@@ -2510,6 +2510,7 @@ class PredictorCalculation:
             collections_by_period=collections_by_period,
             common_bands=common_bands,
             histogram_matched=histogram_matched,
+            radiometric_matching=radiometric_matching,
             mode=mode,
             dem_source=dem_source,
             period_order=period_order,
@@ -2653,7 +2654,7 @@ class EECorrelationAnalysis:
             samples = self.generate_random_samples(num_samples=num_samples, seed=seed)
             
             # Get band names from the image
-            band_names = self.image.bandNames().getInfo()
+            band_names = self.image.bandNames().getInfo() or []
             n_bands = len(band_names)
             
             logger.info(f"Processing {n_bands} bands: {band_names}")
@@ -3346,6 +3347,7 @@ class RFE_CV:
         n_jobs: int = 1,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
         verbose: bool = True,
+        scoring: str = "accuracy",
     ):
         self.training_data = training_data
         self.class_property = class_property
@@ -3365,6 +3367,7 @@ class RFE_CV:
         self.n_jobs = n_jobs
         self.progress_callback = progress_callback
         self.verbose = verbose
+        self.scoring = scoring
 
         if isinstance(self.training_data, ee.FeatureCollection):
             ensure_ee_initialized()
@@ -3597,7 +3600,7 @@ class RFE_CV:
                 step=self.step,
                 min_features_to_select=self.n_features_to_select,
                 cv=cv_splitter,
-                scoring="accuracy",
+                scoring=self.scoring,
                 n_jobs=self.n_jobs,
             )
             selector.fit(X, y)

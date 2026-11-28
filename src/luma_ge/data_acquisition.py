@@ -216,26 +216,31 @@ class Reflectance_Data:
             'description': 'NASA Harmonized Sentinel-2 MSI Surface Reflectance (HLSS30 v2.0, 30m)',
         },
     }
-    #Roy et al. (2016) Table 2 OLS coefficients transforming Landsat TM/ETM+ (L4/L5/L7) SR to OLI (L8/L9) SR
-    #BRDF correction coefficient
-    ROY2016_COEFFICIENTS = {
+    # Roy et al. (2016, RSE 185:57-70) Table 2 Reduced Major Axis (RMA) coefficients
+    # transforming Landsat TM/ETM+ (L4/L5/L7) Surface Reflectance to OLI (L8/L9) SR:
+    #     rho_OLI = slope * rho_ETM + intercept
+    # RMA (Type II regression) is used over Table 2 OLS to avoid OLS attenuation bias
+    # and preserve reflectance variance / spectral index contrast across dark and bright targets.
+    LANDSAT_HARMONIZATION_COEFFICIENTS = {
         'slopes': {
-            'BLUE': 0.9747,
-            'GREEN': 0.9822,
-            'RED': 0.9739,
-            'NIR': 1.0113,
-            'SWIR1': 1.0071,
-            'SWIR2': 1.0106,
+            'BLUE': 0.9785,
+            'GREEN': 0.9542,
+            'RED': 0.9825,
+            'NIR': 1.0073,
+            'SWIR1': 1.0171,
+            'SWIR2': 0.9949,
         },
         'intercepts': {
-            'BLUE': 0.0003,
-            'GREEN': 0.0033,
-            'RED': 0.0010,
-            'NIR': 0.0051,
-            'SWIR1': 0.0043,
-            'SWIR2': 0.0030,
+            'BLUE': -0.0095,
+            'GREEN': -0.0016,
+            'RED': -0.0022,
+            'NIR': -0.0021,
+            'SWIR1': -0.0030,
+            'SWIR2': 0.0029,
         },
     }
+    # Backwards-compatible alias (deprecated: use LANDSAT_HARMONIZATION_COEFFICIENTS)
+    BRDF_COEFFICIENTS = LANDSAT_HARMONIZATION_COEFFICIENTS
     #Define the thermal datasets. The thermal bands used is from Collection 2 Top-of-atmosphere data 
     #The TOA data provide consistent result and contain minimum missing pixel data
     #Note: Landsat 1-3 MSS sensors did not have thermal bands, so they are excluded
@@ -1468,25 +1473,46 @@ class Reflectance_Data:
             'filtered_collection': filtered_stats,
             'detailed_stats_computed': compute_detailed_stats,
         }
-    #core execution of Bidirectional Reflectance Distribution Function (BRDF) Harmonization
-    #harmonize spectral reflectance between two imagery sensor 
-    def apply_brdf_harmonization(self, image: ee.Image, sensor_type: str) -> ee.Image:
+    # Cross-sensor spectral bandpass (SRF) harmonization: Landsat TM/ETM+ -> OLI
+    def apply_landsat_harmonization(self, image: ee.Image, sensor_type: str) -> ee.Image:
         """
-        Apply Roy et al. (2016) Bidirectional Reflectance Distribution Function (BRDF) 
-        Table 2 OLS linear regression coefficients to transform
-        Landsat 4/5/7 TM/ETM+ Surface Reflectance (`BLUE..SWIR2`) into Landsat 8/9 OLI
-        equivalent Surface Reflectance:
+        Apply Roy et al. (2016, *RSE* 185, 57–70) Table 2 Reduced Major Axis (RMA)
+        cross-sensor spectral bandpass transformation coefficients to harmonize
+        Landsat 4/5/7 TM/ETM+ Surface Reflectance (``BLUE..SWIR2``) into
+        Landsat 8/9 OLI equivalent Surface Reflectance:
 
             rho_OLI = slope * rho_ETM + intercept
 
-        For sensors other than `'L4'`, `'L5'`, `'L7'`, returns ``image`` unchanged.
+        Notes
+        -----
+        - **Why RMA instead of OLS:** Roy et al. (2016, Table 2) publish both
+          Ordinary Least Squares (OLS) and Reduced Major Axis (RMA) regression
+          functions. OLS assumes zero noise in ETM+ and suffers from attenuation
+          bias (flatter slopes ``0.84–0.90`` with large positive intercepts such as
+          ``+0.0412`` in NIR), which compresses dynamic range and artificially
+          brightens dark land covers (water, dense forest). RMA (Type II regression)
+          accounts for error in both sensors, preserves reflectance variance and
+          vegetation index contrast, and is invertible—making it the standard choice
+          for LULC classification and multi-decadal Landsat time-series workflows.
+        - This corrects **Spectral Response Function (SRF / bandpass)** differences
+          only; for viewing/solar geometry **BRDF** normalization (Roy et al., 2016,
+          *RSE* 176, 255–271), use :class:`luma_ge.imagery_correction.BRDF_Correction`.
+        - For sensors other than ``'L4'``, ``'L5'``, ``'L7'``, returns ``image`` unchanged.
+
+        References
+        ----------
+        Roy, D.P., Kovalskyy, V., Zhang, H.K., Vermote, E.F., Yan, L., Kumar, S.S.
+        & Egorov, A. (2016). Characterization of Landsat-7 to Landsat-8 reflective
+        wavelength and normalized difference vegetation index continuity.
+        *Remote Sensing of Environment*, 185, 57–70.
+        https://doi.org/10.1016/j.rse.2015.12.024
         """
         if sensor_type not in ('L4', 'L5', 'L7'):
             return image
 
         bands = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
-        slopes = [self.ROY2016_COEFFICIENTS['slopes'][b] for b in bands]
-        intercepts = [self.ROY2016_COEFFICIENTS['intercepts'][b] for b in bands]
+        slopes = [self.LANDSAT_HARMONIZATION_COEFFICIENTS['slopes'][b] for b in bands]
+        intercepts = [self.LANDSAT_HARMONIZATION_COEFFICIENTS['intercepts'][b] for b in bands]
 
         slope_img = ee.Image.constant(slopes).rename(bands)
         itcp_img = ee.Image.constant(intercepts).rename(bands)
@@ -1503,6 +1529,15 @@ class Reflectance_Data:
             .addBands(harmonized, bands, True)
             .copyProperties(image, image.propertyNames())
         )
+
+    def apply_brdf_harmonization(self, image: ee.Image, sensor_type: str) -> ee.Image:
+        """
+        Deprecated alias for :meth:`apply_landsat_harmonization`.
+
+        Retained for backwards compatibility; applies Roy et al. (2016, *RSE* 185)
+        Table 2 RMA cross-sensor spectral bandpass harmonization (not BRDF).
+        """
+        return self.apply_landsat_harmonization(image, sensor_type)
     #new function
     #entry point for multitemporal anlaysis
     def get_multitemporal_optical_data(
@@ -1534,7 +1569,8 @@ class Reflectance_Data:
             or a list of period dicts/objects each carrying a `'label'`.
             Must contain at least 2 distinct periods.
         harmonize_landsat : bool, optional
-            Apply Roy et al. (2016) OLS harmonization to Landsat 4/5/7 SR collections.
+            Apply Roy et al. (2016, *RSE* 185) Table 2 RMA cross-sensor bandpass
+            harmonization to Landsat 4/5/7 SR collections (after BRDF/SCSc).
             Default `True`.
         apply_brdf : bool, optional
             Apply `BRDF_Correction` to Landsat 4-9 and Sentinel-2 collections.
@@ -1624,16 +1660,16 @@ class Reflectance_Data:
                     compute_detailed_stats=compute_detailed_stats,
                 )
                 sensor_code = self.OPTICAL_DATASETS[sensor_key]['sensor']
-                if harmonize_landsat and sensor_code in ('L4', 'L5', 'L7'):
-                    def _make_harmonize_fn(sc):
-                        return lambda img: self.apply_brdf_harmonization(img, sc)
-
-                    col = col.map(_make_harmonize_fn(sensor_code))
-
+                # Textbook physical order (NASA HLS / Poortinga): BRDF -> SCSc Topo -> Cross-sensor bandpass (RMA)
                 if apply_brdf and brdf_corrector is not None and sensor_code in ('L4', 'L5', 'L7', 'L8', 'L9'):
                     col = brdf_corrector.correct_collection(col, verbose=verbose)
                 if apply_topo_correction and topo_corrector is not None and sensor_code in ('L4', 'L5', 'L7', 'L8', 'L9'):
                     col = topo_corrector.correct_collection(col, dem=dem, scale=30, verbose=verbose)
+                if harmonize_landsat and sensor_code in ('L4', 'L5', 'L7'):
+                    def _make_harmonize_fn(sc):
+                        return lambda img: self.apply_landsat_harmonization(img, sc)
+
+                    col = col.map(_make_harmonize_fn(sensor_code))
 
                 if include_thermal and self.has_thermal_capability(sensor_key):
                     thermal_key = sensor_key.replace('_SR', '_TOA')

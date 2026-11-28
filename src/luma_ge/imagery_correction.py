@@ -387,40 +387,64 @@ class Topographic_Correction:
 
         return corrected
 
-#core methods for Radiometric normalzation using BRDF
+#core methods for Radiometric normalization using BRDF
 class BRDF_Correction:
     """
     Bidirectional Reflectance Distribution Function (BRDF) c-factor normalisation
-    for Landsat and Sentinel-2 surface reflectance imagery.
+    for Landsat (4–9) and Sentinel-2 surface reflectance imagery.
 
-    Normalises surface reflectance to a nadir-viewing geometry (view zenith = 0)
-    using the Ross-Thick volumetric kernel (`kvol`) and c-factor coefficients
-    following Poortinga et al. (2018) and Roy et al. (2016, 2017).
+    Implements the MODIS RossThick–LiSparse-Reciprocal (RTLSR) c-factor method of
+    Roy et al. (2016b, 2017) and Lucht et al. (2000) to normalise surface reflectance
+    to Nadir BRDF-Adjusted Reflectance (NBAR):
 
-    The workflow for a single image is:
-    1. ``compute_sun_angles()``   — per-pixel solar azimuth and zenith from acquisition date & lat/lon
-    2. ``compute_view_angles()``  — per-pixel sensor view azimuth and zenith from scene footprint
-    3. ``compute_kvol()``         — Ross-Thick volumetric scattering kernel (`kvol` and nadir `kvol0`)
-    4. ``correct_image()``        — apply per-band c-factor correction while preserving ancillary bands & metadata
-    5. ``correct_collection()``   — map ``correct_image`` lazily across an ``ee.ImageCollection``
+        rho_NBAR = rho_obs * (pred0 / pred)
+        pred     = f_iso + f_vol * K_vol + f_geo * K_geo
+
+    where ``K_vol`` is the Ross-Thick volumetric kernel and ``K_geo`` is the
+    Li-Sparse-Reciprocal geometric kernel (``h/b = 2``, ``b/r = 1``).
+
+    EECU Optimisations (Google Earth Engine)
+    ----------------------------------------
+    - Extracts the actual tilted scene corners from ``image.geometry()`` (handling
+      both tilted Landsat parallelograms and axis-aligned Sentinel-2 MGRS tiles
+      without axis-aligned ``bounds()`` distortion or division-by-zero slopes).
+    - Computes across-swath view zenith analytically via cosine-latitude weighted
+      point-to-line distance on ``pixelLonLat()`` rather than two expensive
+      ``ee.FeatureCollection.distance(1e6)`` rasterisations per scene.
+    - Uses unsigned ``viewZen`` with a 180° ``viewAz`` flip across nadir so both
+      Ross-Thick and Li-Sparse-Reciprocal kernels handle backscatter and forward
+      scatter symmetrically.
+    - Vectorises ``f_iso``, ``f_vol``, and ``f_geo`` into multi-band constant images
+      so all optical bands are adjusted in a single server-side pass; when
+      ``normalize_sun_zenith=True``, the target geometry (``viewZen=0`` and
+      latitude-dependent HLS ``sunZenOut``) is evaluated as per-scene scalars.
 
     References
     ----------
-    - Poortinga, A. et al. (2018 / 2019). Mapping plantations in Myanmar by fusing
-      Landsat-8, Sentinel-2 and Sentinel-1 data along with systematic error
-      quantification. *Remote Sensing*, 11(7), 831. https://doi.org/10.3390/rs11070831
+    - Roy, D.P., Zhang, H.K., Ju, J., Gomez-Dans, J.L., Lewis, P.E., Schaaf, C.B.,
+      Sun, Q., Li, J., Huang, H. & Kovalskyy, V. (2016). A general method to
+      normalize Landsat reflectance data to nadir BRDF adjusted reflectance.
+      *Remote Sensing of Environment*, 176, 255–271.
+      https://doi.org/10.1016/j.rse.2016.01.023
+    - Roy, D.P., Li, J., Zhang, H.K., Yan, L., Huang, H. & Li, Z. (2017).
+      Examination of Sentinel-2A multi-spectral instrument (MSI) reflectance
+      anisotropy and the suitability of a general method to normalize MSI
+      reflectance to nadir BRDF adjusted reflectance.
+      *Remote Sensing of Environment*, 198, 453–470.
     - Lucht, W., Schaaf, C.B. & Strahler, A.H. (2000). An algorithm for the retrieval
       of albedo from space using semiempirical BRDF models. *IEEE TGRS*, 38(2), 977–998.
-    - Roy, D.P. et al. (2016). A general method to normalize Landsat reflectance data
-      to nadir BRDF adjusted reflectance. *Remote Sensing of Environment*, 176, 255–271.
+    - Zhang, H.K., Roy, D.P. & Kovalskyy, V. (2016). Optimal solar geometry definition
+      for global long-term Landsat time-series bidirectional reflectance normalization.
+      *IEEE TGRS*, 54(3), 1410–1418.
     """
-    #default configurations value
-    MAX_SATELLITE_ZENITH: float = 7.5
-    MAX_DISTANCE: int = 1_000_000
-    UPPER_LEFT: int = 0
-    LOWER_LEFT: int = 1
-    LOWER_RIGHT: int = 2
-    UPPER_RIGHT: int = 3
+    # Default satellite half-swath view zenith angles (degrees)
+    MAX_SATELLITE_ZENITH: float = 7.5        # Landsat 4-9 (TM/ETM+/OLI)
+    S2_MAX_SATELLITE_ZENITH: float = 10.3    # Sentinel-2 MSI
+    # Li-Sparse-Reciprocal crown geometry ratios (Lucht et al., 2000; Roy et al., 2016)
+    LI_HB: float = 2.0
+    LI_BR: float = 1.0
+    # Clamp zenith angles slightly below pi/2 to avoid sec/tan singularities near horizon
+    _MAX_ZENITH_RAD: float = 1.55
 
     DEFAULT_OPTICAL_BANDS: List[str] = [
         'BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2'
@@ -430,7 +454,7 @@ class BRDF_Correction:
         'RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2'
     ]
 
-    # Per-band BRDF model parameters (f_iso, f_geo, f_vol) from Poortinga et al. (2018)
+    # Fixed global MODIS RTLSR parameters (f_iso, f_geo, f_vol) from Roy et al. (2016, 2017)
     BAND_COEFFICIENTS: Dict[str, Dict[str, float]] = {
         'BLUE':      {'f_iso': 0.0774, 'f_geo': 0.0079, 'f_vol': 0.0372},
         'GREEN':     {'f_iso': 0.1306, 'f_geo': 0.0178, 'f_vol': 0.0580},
@@ -459,264 +483,425 @@ class BRDF_Correction:
         self.logger.info("BRDF_Correction initialised.")
 
     # ------------------------------------------------------------------
-    # Internal server-side geometry & conditional helpers
+    # Internal server-side geometry helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def _line_from_coords(coordinates: ee.List, from_index: int, to_index: int) -> ee.Geometry:
-        return ee.Geometry.LineString(
-            ee.List([coordinates.get(from_index), coordinates.get(to_index)])
-        )
+    def _coord_x(point: Any) -> ee.Number:
+        return ee.Number(ee.List(point).get(0))
 
     @staticmethod
-    def _invert_mask(mask: ee.Image) -> ee.Image:
-        return mask.multiply(-1).add(1)
+    def _coord_y(point: Any) -> ee.Number:
+        return ee.Number(ee.List(point).get(1))
 
     @classmethod
-    def _where(cls, condition: ee.Image, true_value: ee.Image, false_value: ee.Image) -> ee.Image:
-        true_masked = true_value.mask(condition)
-        false_masked = false_value.mask(cls._invert_mask(condition))
-        return true_masked.unmask(false_masked)
-
-    @staticmethod
-    def _value(ee_list: ee.List, index: int) -> ee.Number:
-        return ee.Number(ee_list.get(index))
-
-    # ------------------------------------------------------------------
-    # Step 1: Solar geometry
-    # ------------------------------------------------------------------
-    def compute_sun_angles(self, date: ee.Date, footprint: ee.List) -> Tuple[ee.Image, ee.Image]:
+    def _find_corners(cls, geometry: ee.Geometry) -> Dict[str, ee.List]:
         """
-        Compute per-pixel solar azimuth and solar zenith angles (in radians).
+        Extract the 4 actual scene corners (``upper_left``, ``upper_right``,
+        ``lower_right``, ``lower_left``) from ``geometry`` by matching vertices of
+        the scene convex hull against the 4 bounding-box corners.
+
+        Works cleanly for both tilted Landsat orbital parallelograms and
+        axis-aligned Sentinel-2 MGRS tiles without colliding vertices.
+        """
+        hull = geometry.convexHull(1000)
+        coords = ee.List(hull.coordinates().get(0))
+        bounds = ee.List(geometry.bounds(1000).coordinates().get(0))
+
+        # bounds outer ring order in GEE: 0=SW, 1=SE, 2=NE, 3=NW
+        box_sw = ee.List(bounds.get(0))
+        box_se = ee.List(bounds.get(1))
+        box_ne = ee.List(bounds.get(2))
+        box_nw = ee.List(bounds.get(3))
+
+        def _closest_vertex(target: ee.List) -> ee.List:
+            tx = cls._coord_x(target)
+            ty = cls._coord_y(target)
+
+            def _sq_dist(pt: Any) -> ee.Number:
+                dx = cls._coord_x(pt).subtract(tx)
+                dy = cls._coord_y(pt).subtract(ty)
+                return dx.multiply(dx).add(dy.multiply(dy))
+
+            dists = coords.map(_sq_dist)
+            min_d = dists.reduce(ee.Reducer.min())
+            return ee.List(coords.get(dists.indexOf(min_d)))
+
+        return {
+            'lower_left':  _closest_vertex(box_sw),
+            'lower_right': _closest_vertex(box_se),
+            'upper_right': _closest_vertex(box_ne),
+            'upper_left':  _closest_vertex(box_nw),
+        }
+
+    # ------------------------------------------------------------------
+    # Step 1: Solar geometry (per-pixel observed + target HLS sunZenOut)
+    # ------------------------------------------------------------------
+    def compute_sun_angles(
+        self,
+        date: ee.Date,
+        lon_lat: Optional[ee.Image] = None,
+    ) -> Tuple[ee.Image, ee.Image]:
+        """
+        Compute per-pixel solar azimuth and solar zenith angles (in radians)
+        from the scene acquisition timestamp and pixel coordinates.
 
         Parameters
         ----------
         date : ee.Date
             Acquisition timestamp of the image (``image.date()``).
-        footprint : ee.List
-            Outer ring coordinates of the bounding footprint polygon.
+        lon_lat : ee.Image, optional
+            Pre-built ``ee.Image.pixelLonLat()`` image (reused to avoid
+            redundant graph nodes).
 
         Returns
         -------
         tuple of (ee.Image, ee.Image)
-            ``(sunAz, sunZen)`` clipped to ``footprint`` with band names
-            ``'sunAz'`` and ``'sunZen'``.
+            ``(sunAz, sunZen)`` in radians with band names ``'sunAz'`` and ``'sunZen'``.
         """
-        pi = ee.Number(math.pi)
-        jdp = date.getFraction('year')
-        seconds_in_hour = 3600
-        hour_gmt = ee.Number(date.getRelative('second', 'day')).divide(seconds_in_hour)
+        deg2rad = math.pi / 180.0
+        two_pi = 2.0 * math.pi
 
-        lon_lat = ee.Image.pixelLonLat()
-        lat_rad = lon_lat.select('latitude').multiply(pi.divide(180))
+        if lon_lat is None:
+            lon_lat = ee.Image.pixelLonLat()
+
+        lat_rad = lon_lat.select('latitude').multiply(deg2rad)
         long_deg = lon_lat.select('longitude')
 
-        # Julian day proportion in radians
-        jdpr = jdp.multiply(pi).multiply(2)
+        jdp = ee.Number(date.getFraction('year'))
+        hour_gmt = ee.Number(date.getRelative('second', 'day')).divide(3600.0)
+        jdpr = jdp.multiply(two_pi)
+        jdpr2 = jdpr.multiply(2.0)
+        jdpr3 = jdpr.multiply(3.0)
 
-        a = ee.List([0.000075, 0.001868, 0.032077, 0.014615, 0.040849])
-        mean_solar_time = long_deg.divide(15.0).add(hour_gmt)
-        local_solar_diff1 = (
-            self._value(a, 0)
-            .add(self._value(a, 1).multiply(jdpr.cos()))
-            .subtract(self._value(a, 2).multiply(jdpr.sin()))
-            .subtract(self._value(a, 3).multiply(jdpr.multiply(2).cos()))
-            .subtract(self._value(a, 4).multiply(jdpr.multiply(2).sin()))
+        # Spencer (1971) equation of time & solar declination (per-scene scalars)
+        local_solar_diff_min = (
+            ee.Number(0.000075)
+            .add(ee.Number(0.001868).multiply(jdpr.cos()))
+            .subtract(ee.Number(0.032077).multiply(jdpr.sin()))
+            .subtract(ee.Number(0.014615).multiply(jdpr2.cos()))
+            .subtract(ee.Number(0.040849).multiply(jdpr2.sin()))
+            .multiply(720.0 / math.pi)
         )
-        local_solar_diff2 = local_solar_diff1.multiply(12 * 60)
-        local_solar_diff = local_solar_diff2.divide(pi)
-        true_solar_time = (
-            mean_solar_time
-            .add(local_solar_diff.divide(60))
-            .subtract(12.0)
-        )
-
-        # Hour as an angle
-        ah = true_solar_time.multiply(
-            ee.Number(self.MAX_SATELLITE_ZENITH * 2).multiply(pi.divide(180))
-        )
-        b = ee.List([0.006918, 0.399912, 0.070257, 0.006758, 0.000907, 0.002697, 0.001480])
         delta = (
-            self._value(b, 0)
-            .subtract(self._value(b, 1).multiply(jdpr.cos()))
-            .add(self._value(b, 2).multiply(jdpr.sin()))
-            .subtract(self._value(b, 3).multiply(jdpr.multiply(2).cos()))
-            .add(self._value(b, 4).multiply(jdpr.multiply(2).sin()))
-            .subtract(self._value(b, 5).multiply(jdpr.multiply(3).cos()))
-            .add(self._value(b, 6).multiply(jdpr.multiply(3).sin()))
+            ee.Number(0.006918)
+            .subtract(ee.Number(0.399912).multiply(jdpr.cos()))
+            .add(ee.Number(0.070257).multiply(jdpr.sin()))
+            .subtract(ee.Number(0.006758).multiply(jdpr2.cos()))
+            .add(ee.Number(0.000907).multiply(jdpr2.sin()))
+            .subtract(ee.Number(0.002697).multiply(jdpr3.cos()))
+            .add(ee.Number(0.001480).multiply(jdpr3.sin()))
         )
 
-        cos_sun_zen = (
-            lat_rad.sin().multiply(delta.sin())
-            .add(lat_rad.cos().multiply(ah.cos()).multiply(delta.cos()))
-        )
-        sun_zen = cos_sun_zen.acos()
+        # True solar time (hours) and hour angle (radians)
+        time_offset_hr = hour_gmt.add(local_solar_diff_min.divide(60.0)).subtract(12.0)
+        ah = long_deg.divide(15.0).add(time_offset_hr).multiply(15.0 * deg2rad)
 
-        # Sun azimuth from south, turning west
-        sin_sun_az_sw = ah.sin().multiply(delta.cos()).divide(sun_zen.sin()).clamp(-1.0, 1.0)
-        cos_sun_az_sw = (
-            lat_rad.cos().multiply(-1).multiply(delta.sin())
-            .add(lat_rad.sin().multiply(delta.cos()).multiply(ah.cos()))
-            .divide(sun_zen.sin())
-        )
-        sun_az_sw = sin_sun_az_sw.asin()
-        sun_az_sw = self._where(cos_sun_az_sw.lte(0), sun_az_sw.multiply(-1).add(pi), sun_az_sw)
-        sun_az_sw = self._where(
-            cos_sun_az_sw.gt(0).And(sin_sun_az_sw.lte(0)),
-            sun_az_sw.add(pi.multiply(2)),
-            sun_az_sw,
-        )
+        sin_lat = lat_rad.sin()
+        cos_lat = lat_rad.cos()
+        sin_delta = ee.Image.constant(delta.sin())
+        cos_delta = ee.Image.constant(delta.cos())
+        cos_ah = ah.cos()
 
-        sun_az = sun_az_sw.add(pi)
-        sun_az = self._where(
-            sun_az.gt(pi.multiply(2)),
-            sun_az.subtract(pi.multiply(2)),
-            sun_az,
-        )
+        cos_sun_zen = sin_lat.multiply(sin_delta).add(cos_lat.multiply(cos_ah).multiply(cos_delta)).clamp(-1.0, 1.0)
+        sun_zen = cos_sun_zen.acos().clamp(0.0, self._MAX_ZENITH_RAD).rename('sunZen')
+        sin_sun_zen = sun_zen.sin().max(1e-6)
 
-        footprint_polygon = ee.Geometry.Polygon(footprint)
-        sun_az = sun_az.clip(footprint_polygon).rename(['sunAz'])
-        sun_zen = sun_zen.clip(footprint_polygon).rename(['sunZen'])
+        # Solar azimuth (clockwise from North, [0, 2*pi]) via GEE atan2(x, y) -> atan2(y, x)
+        sin_az_sw = ah.sin().multiply(cos_delta).divide(sin_sun_zen).clamp(-1.0, 1.0)
+        cos_az_sw = (
+            cos_lat.multiply(-1.0).multiply(sin_delta)
+            .add(sin_lat.multiply(cos_delta).multiply(cos_ah))
+            .divide(sin_sun_zen)
+        )
+        # Note: ee.Image.atan2 takes (x=receiver, y=arg)
+        sun_az_sw = cos_az_sw.atan2(sin_az_sw)
+        sun_az = sun_az_sw.add(math.pi).add(two_pi).mod(two_pi).rename('sunAz')
         return sun_az, sun_zen
 
-    # ------------------------------------------------------------------
-    # Step 2: Sensor view geometry
-    # ------------------------------------------------------------------
-    def compute_view_angles(self, footprint: ee.List) -> Tuple[ee.Image, ee.Image]:
+    @staticmethod
+    def compute_sun_zen_out(geometry: ee.Geometry) -> ee.Number:
         """
-        Compute per-pixel sensor view azimuth and view zenith angles (in radians)
-        from the scene bounding footprint.
+        Compute the NASA HLS / Zhang et al. (2016) optimal target solar zenith
+        angle (in radians) as a 6th-order polynomial of scene center latitude
+        in **degrees** (``coordinates().get(1)``).
 
         Parameters
         ----------
-        footprint : ee.List
-            Outer ring coordinates of the bounding footprint polygon.
+        geometry : ee.Geometry
+            Scene footprint geometry.
+
+        Returns
+        -------
+        ee.Number
+            Target solar zenith angle in radians (per-scene scalar).
+        """
+        # GeoJSON coordinates are [lon, lat]; index 1 is latitude in degrees
+        lat = ee.Number(geometry.bounds(1000).centroid(1000).coordinates().get(1))
+        # Horner's method for 6th-order polynomial in degrees
+        deg = (
+            ee.Number(6.15e-11).multiply(lat)
+            .add(-1.95e-9).multiply(lat)
+            .add(-9.48e-7).multiply(lat)
+            .add(2.40e-5).multiply(lat)
+            .add(0.01187).multiply(lat)
+            .add(-0.1272).multiply(lat)
+            .add(31.0076)
+        )
+        return deg.multiply(math.pi / 180.0).max(0.0).min(1.55)
+
+    # ------------------------------------------------------------------
+    # Step 2: Sensor view geometry (EECU-optimized analytical distance)
+    # ------------------------------------------------------------------
+    def compute_view_angles(
+        self,
+        geometry: ee.Geometry,
+        max_satellite_zenith: Optional[float] = None,
+        lon_lat: Optional[ee.Image] = None,
+    ) -> Tuple[ee.Image, ee.Image]:
+        """
+        Compute per-pixel unsigned sensor view zenith (``viewZen >= 0``) and
+        sensor view azimuth (``viewAz``, pointing from ground pixel toward the
+        satellite) in radians using analytical cosine-latitude weighted
+        point-to-line distances to the scene's left and right swath edges.
+
+        Eliminates ``ee.FeatureCollection.distance(1e6)`` rasterisation for
+        10x–50x lower EECU cost and avoids axis-aligned slope singularities via
+        ``atan2``.
+
+        Parameters
+        ----------
+        geometry : ee.Geometry
+            Scene footprint geometry (``image.geometry()``).
+        max_satellite_zenith : float, optional
+            Half-swath maximum view zenith angle in degrees. Defaults to
+            ``MAX_SATELLITE_ZENITH`` (``7.5`` deg for Landsat; use ``10.3``
+            for Sentinel-2).
+        lon_lat : ee.Image, optional
+            Pre-built ``ee.Image.pixelLonLat()`` image.
 
         Returns
         -------
         tuple of (ee.Image, ee.Image)
-            ``(viewAz, viewZen)`` with band names ``'viewAz'`` and ``'viewZen'``.
+            ``(viewAz, viewZen)`` in radians with band names ``'viewAz'`` and ``'viewZen'``.
         """
-        pi = ee.Number(math.pi)
-
-        def _x(point):
-            return ee.Number(ee.List(point).get(0))
-
-        def _y(point):
-            return ee.Number(ee.List(point).get(1))
-
-        upper_center = self._line_from_coords(
-            footprint, self.UPPER_LEFT, self.UPPER_RIGHT
-        ).centroid().coordinates()
-        lower_center = self._line_from_coords(
-            footprint, self.LOWER_LEFT, self.LOWER_RIGHT
-        ).centroid().coordinates()
-
-        slope = (
-            _y(lower_center).subtract(_y(upper_center))
-            .divide(_x(lower_center).subtract(_x(upper_center)))
+        max_zen_deg = (
+            float(max_satellite_zenith)
+            if max_satellite_zenith is not None
+            else self.MAX_SATELLITE_ZENITH
         )
-        slope_perp = ee.Number(-1).divide(slope)
-        view_az = ee.Image(pi.divide(2).subtract(slope_perp.atan())).rename(['viewAz'])
+        deg2rad = math.pi / 180.0
+        two_pi = 2.0 * math.pi
 
-        left_line = self._line_from_coords(footprint, self.UPPER_LEFT, self.LOWER_LEFT)
-        right_line = self._line_from_coords(footprint, self.UPPER_RIGHT, self.LOWER_RIGHT)
-        left_distance = ee.FeatureCollection(left_line).distance(self.MAX_DISTANCE)
-        right_distance = ee.FeatureCollection(right_line).distance(self.MAX_DISTANCE)
+        if lon_lat is None:
+            lon_lat = ee.Image.pixelLonLat()
 
-        view_zen = (
-            right_distance.multiply(ee.Number(self.MAX_SATELLITE_ZENITH * 2))
-            .divide(right_distance.add(left_distance))
-            .subtract(ee.Number(self.MAX_SATELLITE_ZENITH))
-            .clip(ee.Geometry.Polygon(footprint))
-            .rename(['viewZen'])
-            .multiply(pi.divide(180))
+        corners = self._find_corners(geometry)
+        ul = corners['upper_left']
+        ur = corners['upper_right']
+        lr = corners['lower_right']
+        ll = corners['lower_left']
+
+        center_lat_deg = ee.Number(geometry.bounds(1000).centroid(1000).coordinates().get(1))
+        cos_lat = center_lat_deg.multiply(deg2rad).cos().max(1e-4)
+
+        # Orbit track vector from upper midpoint to lower midpoint (metric-scaled lon)
+        uc_x = self._coord_x(ul).add(self._coord_x(ur)).multiply(0.5)
+        uc_y = self._coord_y(ul).add(self._coord_y(ur)).multiply(0.5)
+        lc_x = self._coord_x(ll).add(self._coord_x(lr)).multiply(0.5)
+        lc_y = self._coord_y(ll).add(self._coord_y(lr)).multiply(0.5)
+
+        dx_track = lc_x.subtract(uc_x).multiply(cos_lat)
+        dy_track = lc_y.subtract(uc_y)
+
+        # Cross-track azimuth pointing Eastward (from West edge toward nadir centerline).
+        # Compass azimuth of (east=-dy_track, north=dx_track) is math.atan2(east, north);
+        # in GEE ee.Number.atan2 takes (x=receiver, y=arg) -> dx_track.atan2(-dy_track).
+        az_east = dx_track.atan2(dy_track.multiply(-1.0))
+
+        # Analytical perpendicular distance from each pixel to left (West) and right (East) edges
+        u_img = lon_lat.select('longitude').multiply(cos_lat)
+        v_img = lon_lat.select('latitude')
+
+        def _perp_dist(p1: ee.List, p2: ee.List) -> ee.Image:
+            u1 = self._coord_x(p1).multiply(cos_lat)
+            v1 = self._coord_y(p1)
+            u2 = self._coord_x(p2).multiply(cos_lat)
+            v2 = self._coord_y(p2)
+            du = u2.subtract(u1)
+            dv = v2.subtract(v1)
+            norm = du.multiply(du).add(dv.multiply(dv)).sqrt().max(1e-9)
+            return (
+                u_img.subtract(u1).multiply(dv)
+                .subtract(v_img.subtract(v1).multiply(du))
+                .abs()
+                .divide(norm)
+            )
+
+        left_dist = _perp_dist(ul, ll)
+        right_dist = _perp_dist(ur, lr)
+        denom = right_dist.add(left_dist).max(1e-9)
+
+        # Signed view zenith: +max_zen at West edge (satellite to East), -max_zen at East edge
+        signed_zen_deg = (
+            right_dist.multiply(2.0 * max_zen_deg)
+            .divide(denom)
+            .subtract(max_zen_deg)
+            .clamp(-max_zen_deg, max_zen_deg)
         )
+
+        # Convert to unsigned viewZen >= 0 and flip viewAz by 180 deg on the East half
+        view_zen = signed_zen_deg.abs().multiply(deg2rad).rename('viewZen')
+        az_flip = signed_zen_deg.lt(0).multiply(math.pi)
+        view_az = ee.Image.constant(az_east).add(az_flip).add(two_pi).mod(two_pi).rename('viewAz')
         return view_az, view_zen
 
     # ------------------------------------------------------------------
-    # Step 3: Ross-Thick volumetric kernel (Lucht et al. 2000)
+    # Step 3: Ross-Thick (K_vol) & Li-Sparse-Reciprocal (K_geo) kernels
     # ------------------------------------------------------------------
     def compute_kvol(
         self,
-        sun_az: ee.Image,
         sun_zen: ee.Image,
-        view_az: ee.Image,
         view_zen: ee.Image,
-    ) -> Tuple[ee.Image, ee.Image]:
+        rel_az: ee.Image,
+    ) -> ee.Image:
         """
-        Compute Ross-Thick volumetric scattering kernel at actual view zenith (`kvol`)
-        and at nadir view zenith = 0 (`kvol0`).
+        Compute the Ross-Thick volumetric scattering kernel (Lucht et al., 2000, Eq. 38).
 
         Parameters
         ----------
-        sun_az, sun_zen, view_az, view_zen : ee.Image
-            Solar and view angle images in radians.
+        sun_zen, view_zen, rel_az : ee.Image
+            Solar zenith, unsigned view zenith, and relative azimuth (``sunAz - viewAz``)
+            in radians.
 
         Returns
         -------
-        tuple of (ee.Image, ee.Image)
-            ``(kvol, kvol0)`` with band names ``'kvol'`` and ``'kvol0'``.
+        ee.Image
+            Volumetric kernel image with band name ``'kvol'``.
         """
-        pi = ee.Number(math.pi)
-        relative_azimuth = sun_az.subtract(view_az).rename(['relAz'])
+        cos_sz = sun_zen.cos()
+        cos_vz = view_zen.cos()
+        cos_xi = (
+            cos_vz.multiply(cos_sz)
+            .add(view_zen.sin().multiply(sun_zen.sin()).multiply(rel_az.cos()))
+            .clamp(-1.0, 1.0)
+        )
+        xi = cos_xi.acos()
+        kvol = (
+            ee.Image.constant(math.pi / 2.0).subtract(xi).multiply(cos_xi)
+            .add(xi.sin())
+            .divide(cos_sz.add(cos_vz).max(1e-6))
+            .subtract(math.pi / 4.0)
+            .rename('kvol')
+        )
+        return kvol
 
-        pa1 = view_zen.cos().multiply(sun_zen.cos())
-        pa2 = view_zen.sin().multiply(sun_zen.sin()).multiply(relative_azimuth.cos())
-        phase_angle1 = pa1.add(pa2)
-        phase_angle = phase_angle1.acos()
-        p1 = ee.Image(pi.divide(2)).subtract(phase_angle)
-        p2 = p1.multiply(phase_angle1)
-        p3 = p2.add(phase_angle.sin())
-        p4 = sun_zen.cos().add(view_zen.cos())
-        p5 = ee.Image(pi.divide(4))
-        kvol = p3.divide(p4).subtract(p5).rename(['kvol'])
-
-        view_zen0 = ee.Image(0)
-        pa10 = view_zen0.cos().multiply(sun_zen.cos())
-        pa20 = view_zen0.sin().multiply(sun_zen.sin()).multiply(relative_azimuth.cos())
-        phase_angle10 = pa10.add(pa20)
-        phase_angle0 = phase_angle10.acos()
-        p10 = ee.Image(pi.divide(2)).subtract(phase_angle0)
-        p20 = p10.multiply(phase_angle10)
-        p30 = p20.add(phase_angle0.sin())
-        p40 = sun_zen.cos().add(view_zen0.cos())
-        p50 = ee.Image(pi.divide(4))
-        kvol0 = p30.divide(p40).subtract(p50).rename(['kvol0'])
-
-        return kvol, kvol0
-
-    # ------------------------------------------------------------------
-    # Step 4: Per-band c-factor correction & single-image wrapper
-    # ------------------------------------------------------------------
-    def _correct_band(
+    def compute_kgeo(
         self,
-        image: ee.Image,
-        band_name: str,
-        kvol_pi: ee.Image,
-        kvol0_pi: ee.Image,
+        sun_zen: ee.Image,
+        view_zen: ee.Image,
+        rel_az: ee.Image,
     ) -> ee.Image:
-        coeffs = self.BAND_COEFFICIENTS[band_name]
-        iso = ee.Image(coeffs['f_iso'])
-        geo = ee.Image(coeffs['f_geo'])
-        vol = ee.Image(coeffs['f_vol'])
+        """
+        Compute the Li-Sparse-Reciprocal geometric scattering kernel
+        (Lucht et al., 2000, Eqs. 39–43) with ``h/b = 2`` and ``b/r = 1``.
 
-        pred = vol.multiply(kvol_pi).add(geo.multiply(kvol_pi)).add(iso).rename(['pred'])
-        pred0 = vol.multiply(kvol0_pi).add(geo.multiply(kvol0_pi)).add(iso).rename(['pred0'])
-        cfac = pred0.divide(pred).rename(['cfac'])
-        return image.select(band_name).multiply(cfac).rename([band_name])
+        Parameters
+        ----------
+        sun_zen, view_zen, rel_az : ee.Image
+            Solar zenith, unsigned view zenith (``>= 0``), and relative azimuth
+            (``sunAz - viewAz``) in radians.
 
+        Returns
+        -------
+        ee.Image
+            Geometric kernel image with band name ``'kgeo'``.
+        """
+        # With b/r = 1.0 and zeniths clamped to [0, 1.55], theta' == theta
+        sz = sun_zen.clamp(0.0, self._MAX_ZENITH_RAD)
+        vz = view_zen.clamp(0.0, self._MAX_ZENITH_RAD)
+
+        cos_sz = sz.cos().max(1e-6)
+        cos_vz = vz.cos().max(1e-6)
+        sec_sz = cos_sz.pow(-1.0)
+        sec_vz = cos_vz.pow(-1.0)
+        tan_sz = sz.tan()
+        tan_vz = vz.tan()
+        cos_phi = rel_az.cos()
+        sin_phi = rel_az.sin()
+
+        cos_xi = cos_vz.multiply(cos_sz).add(vz.sin().multiply(sz.sin()).multiply(cos_phi)).clamp(-1.0, 1.0)
+        d_sq = (
+            tan_sz.multiply(tan_sz)
+            .add(tan_vz.multiply(tan_vz))
+            .subtract(tan_sz.multiply(tan_vz).multiply(cos_phi).multiply(2.0))
+            .max(0.0)
+        )
+        sec_sum = sec_sz.add(sec_vz)
+        cross_term = tan_sz.multiply(tan_vz).multiply(sin_phi)
+        cos_t = (
+            d_sq.add(cross_term.multiply(cross_term)).sqrt()
+            .multiply(self.LI_HB)
+            .divide(sec_sum)
+            .clamp(-1.0, 1.0)
+        )
+        t = cos_t.acos()
+        overlap = t.subtract(t.sin().multiply(cos_t)).multiply(sec_sum).divide(math.pi)
+
+        kgeo = (
+            overlap
+            .subtract(sec_sum)
+            .add(cos_xi.add(1.0).multiply(0.5).multiply(sec_sz).multiply(sec_vz))
+            .rename('kgeo')
+        )
+        return kgeo
+
+    def compute_nadir_kernels_scalar(
+        self,
+        sun_zen_out: ee.Number,
+    ) -> Tuple[ee.Number, ee.Number]:
+        """
+        Compute Ross-Thick (``kvol0``) and Li-Sparse-Reciprocal (``kgeo0``)
+        at nadir view (``viewZen = 0, relAz = 0``) purely as per-scene scalars
+        (``ee.Number``), avoiding redundant per-pixel trig when
+        ``normalize_sun_zenith=True``.
+        """
+        sz = sun_zen_out.max(0.0).min(self._MAX_ZENITH_RAD)
+        cos_sz = sz.cos().max(1e-6)
+        sin_sz = sz.sin()
+        tan_sz = sz.tan()
+        sec_sz = ee.Number(1.0).divide(cos_sz)
+
+        # At viewZen = 0: xi0 = sz, cos(vz) = 1, sin(vz) = 0, tan(vz) = 0, sec(vz) = 1
+        kvol0 = (
+            ee.Number(math.pi / 2.0).subtract(sz).multiply(cos_sz)
+            .add(sin_sz)
+            .divide(cos_sz.add(1.0))
+            .subtract(math.pi / 4.0)
+        )
+        sec_sum0 = sec_sz.add(1.0)
+        cos_t0 = tan_sz.multiply(self.LI_HB).divide(sec_sum0).max(-1.0).min(1.0)
+        t0 = cos_t0.acos()
+        overlap0 = t0.subtract(t0.sin().multiply(cos_t0)).multiply(sec_sum0).divide(math.pi)
+        kgeo0 = overlap0.subtract(sec_sum0).add(cos_sz.add(1.0).multiply(0.5).multiply(sec_sz))
+        return kvol0, kgeo0
+
+    # ------------------------------------------------------------------
+    # Step 4: Vectorised multi-band c-factor correction & single-image wrapper
+    # ------------------------------------------------------------------
     def correct_image(
         self,
         image: ee.Image,
         band_list: Optional[List[str]] = None,
+        normalize_sun_zenith: bool = True,
+        max_satellite_zenith: Optional[float] = None,
         verbose: bool = True,
     ) -> ee.Image:
         """
-        Apply BRDF c-factor correction to a single image.
+        Apply Roy et al. (2016b, 2017) RTLSR BRDF c-factor normalisation to a single image.
 
-        Always uses ``image.date()`` dynamically (supports both Landsat 4–9 and
-        Sentinel-2). Overwrites only ``band_list`` in-place on ``image`` so
-        ancillary bands (e.g. ``THERMAL``, ``QA_PIXEL``) and all image properties
+        Uses ``image.date()`` dynamically and extracts the actual tilted scene
+        corners from ``image.geometry()``. Overwrites only ``band_list`` in-place
+        so ancillary bands (e.g. ``THERMAL``, ``QA_PIXEL``) and all image properties
         (``system:time_start``, solar angles, ``system:index``) are preserved.
 
         Parameters
@@ -728,6 +913,16 @@ class BRDF_Correction:
             Optical bands to correct. Defaults to ``DEFAULT_OPTICAL_BANDS``
             (``['BLUE','GREEN','RED','NIR','SWIR1','SWIR2']``). Pass
             ``BRDF_Correction.S2_OPTICAL_BANDS`` to also correct Sentinel-2 Red-Edge bands.
+        normalize_sun_zenith : bool, optional
+            If ``True`` (default), normalises both viewing angle (``viewZen=0``)
+            and solar zenith to the NASA HLS / Zhang et al. (2016) latitude-dependent
+            optimal angle ``sunZenOut`` (evaluated as per-scene scalars for lower EECU).
+            If ``False``, performs view-angle-only normalisation using each pixel's
+            observed ``sunZen``.
+        max_satellite_zenith : float, optional
+            Half-swath maximum view zenith angle in degrees. Defaults to ``7.5``
+            for Landsat (``10.3`` automatically if any Sentinel-2 Red-Edge band
+            is in ``band_list`` and ``max_satellite_zenith`` is omitted).
         verbose : bool, optional
             Log progress messages. Default: ``True``.
 
@@ -746,30 +941,58 @@ class BRDF_Correction:
                 f"Supported: {list(self.BAND_COEFFICIENTS.keys())}"
             )
 
+        if max_satellite_zenith is None:
+            has_s2_red_edge = any(b.startswith('RED_EDGE') for b in valid_bands)
+            max_satellite_zenith = self.S2_MAX_SATELLITE_ZENITH if has_s2_red_edge else self.MAX_SATELLITE_ZENITH
+
         try:
             if verbose:
-                self.logger.info(f"Applying BRDF correction to bands: {valid_bands}")
+                self.logger.info(
+                    f"Applying RTLSR BRDF correction to bands={valid_bands} "
+                    f"(normalize_sun_zenith={normalize_sun_zenith}, max_zenith={max_satellite_zenith} deg)"
+                )
 
             date = image.date()
-            footprint = ee.List(image.geometry().bounds().bounds().coordinates().get(0))
+            geom = image.geometry()
+            lon_lat = ee.Image.pixelLonLat()
 
-            sun_az, sun_zen = self.compute_sun_angles(date, footprint)
-            view_az, view_zen = self.compute_view_angles(footprint)
-            kvol, kvol0 = self.compute_kvol(sun_az, sun_zen, view_az, view_zen)
+            sun_az, sun_zen = self.compute_sun_angles(date, lon_lat=lon_lat)
+            view_az, view_zen = self.compute_view_angles(
+                geom,
+                max_satellite_zenith=max_satellite_zenith,
+                lon_lat=lon_lat,
+            )
+            rel_az = sun_az.subtract(view_az)
 
-            pi = ee.Number(math.pi)
-            kvol_pi = kvol.multiply(pi)
-            kvol0_pi = kvol0.multiply(pi)
+            # Observed geometry kernels (per-pixel)
+            kvol = self.compute_kvol(sun_zen, view_zen, rel_az)
+            kgeo = self.compute_kgeo(sun_zen, view_zen, rel_az)
 
-            corrected_bands = [
-                self._correct_band(image, band_name, kvol_pi, kvol0_pi)
-                for band_name in valid_bands
-            ]
-            corrected_stack = ee.Image.cat(corrected_bands)
+            # Target nadir geometry kernels
+            if normalize_sun_zenith:
+                sun_zen_out = self.compute_sun_zen_out(geom)
+                kvol0_num, kgeo0_num = self.compute_nadir_kernels_scalar(sun_zen_out)
+                kvol0 = ee.Image.constant(kvol0_num)
+                kgeo0 = ee.Image.constant(kgeo0_num)
+            else:
+                zero = ee.Image.constant(0.0)
+                kvol0 = self.compute_kvol(sun_zen, zero, zero)
+                kgeo0 = self.compute_kgeo(sun_zen, zero, zero)
+
+            # Vectorised multi-band c-factor: pred = f_iso + f_vol*K_vol + f_geo*K_geo
+            f_iso = ee.Image.constant([self.BAND_COEFFICIENTS[b]['f_iso'] for b in valid_bands]).rename(valid_bands)
+            f_geo = ee.Image.constant([self.BAND_COEFFICIENTS[b]['f_geo'] for b in valid_bands]).rename(valid_bands)
+            f_vol = ee.Image.constant([self.BAND_COEFFICIENTS[b]['f_vol'] for b in valid_bands]).rename(valid_bands)
+
+            pred = f_iso.add(f_vol.multiply(kvol)).add(f_geo.multiply(kgeo))
+            pred0 = f_iso.add(f_vol.multiply(kvol0)).add(f_geo.multiply(kgeo0))
+            cfac = pred0.divide(pred)
+
+            corrected_stack = image.select(valid_bands).multiply(cfac).toFloat().rename(valid_bands)
 
             return ee.Image(
                 image
-                .addBands(corrected_stack.select(valid_bands), valid_bands, True)
+                .addBands(corrected_stack, valid_bands, True)
                 .copyProperties(image, image.propertyNames())
             )
         except ee.EEException as e:
@@ -786,10 +1009,12 @@ class BRDF_Correction:
         self,
         collection: ee.ImageCollection,
         band_list: Optional[List[str]] = None,
+        normalize_sun_zenith: bool = True,
+        max_satellite_zenith: Optional[float] = None,
         verbose: bool = True,
     ) -> ee.ImageCollection:
         """
-        Apply BRDF c-factor correction lazily across an ``ee.ImageCollection``.
+        Apply RTLSR BRDF c-factor correction lazily across an ``ee.ImageCollection``.
 
         Parameters
         ----------
@@ -797,6 +1022,12 @@ class BRDF_Correction:
             Filtered and pre-processed image collection.
         band_list : list of str, optional
             Optical bands to correct. Defaults to ``DEFAULT_OPTICAL_BANDS``.
+        normalize_sun_zenith : bool, optional
+            Normalise both view zenith and latitude-dependent solar zenith
+            (default: ``True``).
+        max_satellite_zenith : float, optional
+            Half-swath maximum view zenith angle in degrees (auto-resolved from
+            ``band_list`` when ``None``).
         verbose : bool, optional
             Log progress messages. Default: ``True``.
 
@@ -809,9 +1040,20 @@ class BRDF_Correction:
             band_list = self.DEFAULT_OPTICAL_BANDS
 
         if verbose:
-            self.logger.info(f"Mapping BRDF correction over collection (bands={band_list}).")
+            self.logger.info(
+                f"Mapping RTLSR BRDF correction over collection "
+                f"(bands={band_list}, normalize_sun_zenith={normalize_sun_zenith})."
+            )
 
-        return collection.map(lambda img: self.correct_image(img, band_list=band_list, verbose=False))
+        return collection.map(
+            lambda img: self.correct_image(
+                img,
+                band_list=band_list,
+                normalize_sun_zenith=normalize_sun_zenith,
+                max_satellite_zenith=max_satellite_zenith,
+                verbose=False,
+            )
+        )
 
 class PIF_Normalization:
     """

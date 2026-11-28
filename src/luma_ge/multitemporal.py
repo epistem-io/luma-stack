@@ -1,10 +1,7 @@
 """
-Multitemporal Analysis Modules
+Multitemporal Analysis Module
 
 Provides:
-- Conflict-safe multitemporal predictor computation & cross-sensor index filtering
-  (without modifying `src/luma_ge/predictor.py` while upstream predictor branches
-  are pending merge).
 - Lightweight orchestration (`PeriodConfig`, `MultitemporalAnalysis`) across N >= 2
   mapping periods for Batch and Model Transfer workflows.
 """
@@ -36,7 +33,7 @@ _SPYNDEX_TO_LUMA_BAND = {
 
 _LUMA_TO_SPYNDEX_BAND = {v: k for k, v in _SPYNDEX_TO_LUMA_BAND.items()}
 
-
+#multitemporal predictor availability check
 def filter_compatible_indices(
     index_list: Sequence[str],
     available_bands: Sequence[str],
@@ -84,7 +81,7 @@ def filter_compatible_indices(
 
     return compatible, skipped
 
-
+#single image indices calculation to reduce computation load
 def compute_single_image_indices(
     image: ee.Image,
     index_list: Sequence[str],
@@ -140,7 +137,6 @@ def compute_single_image_indices(
                 params.update(defaults)
 
     return calc.spyndex.computeIndex(index=compatible, params=params)
-
 
 def _extract_predictor_selections(predictor_config: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize both `individual_predictors` and flat `predictor_config` schemas."""
@@ -229,6 +225,7 @@ def compute_multitemporal_predictors(
     collections_by_period: Optional[Dict[str, Any]] = None,
     common_bands: Optional[Sequence[str]] = None,
     histogram_matched: bool = False,
+    radiometric_matching: Optional[str] = None,
     mode: str = 'model_transfer',
     dem_source: str = 'NASADEM',
     period_order: Optional[Sequence[str]] = None,
@@ -242,9 +239,12 @@ def compute_multitemporal_predictors(
        periods in Model Transfer mode).
     2. Static terrain layers (`elevation`, `slope`, `aspect`) are computed once
        for ``aoi`` and shared across all periods.
-    3. When ``histogram_matched=True`` (or ``collections_by_period is None``),
-       spectral indices are computed directly from each period's composite
-       ``ee.Image`` so reference and target feature spaces match identically.
+    3. When ``histogram_matched=True``, ``radiometric_matching in ('cdf', 'pif')``,
+       ``collections_by_period is None``, or a period's raw collection is unscaled
+       Sentinel-2 DN (``S2_SR``/``S2`` whose composite was scaled to ``[0, 1]``),
+       spectral indices are computed directly from each period's harmonized
+       composite ``ee.Image`` so indices never bypass PIF/CDF matching or mix
+       ``0–10000`` DN with ``0–1`` Surface Reflectance.
     4. In ``'model_transfer'`` mode (or when ``common_bands`` is supplied),
        optical bands and spectral indices are aligned to ``common_bands`` so
        ``inputProperties`` match 100% across periods.
@@ -261,9 +261,14 @@ def compute_multitemporal_predictors(
             common_bands = composites_by_period.get('common_bands')
         if not histogram_matched:
             histogram_matched = bool(composites_by_period.get('histogram_matched', False))
+        if radiometric_matching is None:
+            radiometric_matching = composites_by_period.get('radiometric_matching')
         composites = composites_by_period['composites']
     else:
         composites = composites_by_period
+
+    rm_mode = str(radiometric_matching).strip().lower() if radiometric_matching is not None else None
+    composite_radiometrically_matched = bool(histogram_matched) or (rm_mode in ('cdf', 'pif'))
 
     if period_order is None:
         period_order = list(composites.keys())
@@ -277,6 +282,7 @@ def compute_multitemporal_predictors(
 
     # Unwrap output of Reflectance_Data.get_multitemporal_optical_data() if provided
     collections: Dict[str, Optional[ee.ImageCollection]] = {}
+    sensors_by_period: Dict[str, Optional[str]] = {}
     if collections_by_period is not None:
         col_entries = (
             collections_by_period['periods']
@@ -285,11 +291,16 @@ def compute_multitemporal_predictors(
         )
         for label in period_order:
             entry = col_entries.get(label)
-            collection = entry.get('collection') if isinstance(entry, dict) else entry
-            collections[label] = cast(Optional[ee.ImageCollection], collection)
+            if isinstance(entry, dict):
+                collections[label] = cast(Optional[ee.ImageCollection], entry.get('collection'))
+                sensors_by_period[label] = entry.get('sensor')
+            else:
+                collections[label] = cast(Optional[ee.ImageCollection], entry)
+                sensors_by_period[label] = None
     else:
         for label in period_order:
             collections[label] = None
+            sensors_by_period[label] = None
 
     selections = _extract_predictor_selections(predictor_config)
     spectral_calc = SpectralCalculator()
@@ -413,8 +424,11 @@ def compute_multitemporal_predictors(
 
             if period_indices:
                 col = collections.get(label)
+                # S2_SR/S2 collections retain raw 0-10000 DN (0.0001 scaling happens on composite)
+                is_unscaled_s2_col = sensors_by_period.get(label) in ('S2_SR', 'S2')
                 can_use_collection = (
-                    not histogram_matched
+                    not composite_radiometrically_matched
+                    and not is_unscaled_s2_col
                     and col is not None
                     and full_collection_required_bands.issubset(set(period_optical_bands))
                 )
@@ -616,7 +630,7 @@ def normalize_period_configs(
     )
     return ordered, [c.label for c in ordered]
 
-
+#core pipeline 
 class MultitemporalAnalysis:
     """
     Lightweight orchestrator for N >= 2 period LULC mapping across Modules 1 and 3-7.
@@ -625,7 +639,7 @@ class MultitemporalAnalysis:
     and **Model Transfer Mode** (single training set on ``reference_period`` transferred
     across harmonized historical/target periods).
     """
-
+    #pipeline parameters
     def __init__(
         self,
         aoi,
@@ -950,6 +964,7 @@ class MultitemporalAnalysis:
             collections_by_period=self.optical_data,
             common_bands=self.composites_result.get('common_bands'),
             histogram_matched=bool(self.composites_result.get('histogram_matched', self.histogram_match)),
+            radiometric_matching=self.composites_result.get('radiometric_matching', self.radiometric_matching),
             mode=effective_mode,
             dem_source=dem_source,
             period_order=self.period_order,
@@ -1017,6 +1032,8 @@ class MultitemporalAnalysis:
         max_samples: Optional[int] = 5000,
         per_period_rfe: bool = False,
         verbose: bool = True,
+        scoring: str = 'accuracy',
+        min_features: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Run optional ``RFE_CV`` recursive feature elimination.
@@ -1025,6 +1042,16 @@ class MultitemporalAnalysis:
         subset on ``reference_period`` and applies that band subset across **all**
         periods so Model Transfer and Batch workflows share the exact same features.
         """
+        if min_features is not None:
+            if (
+                n_features_to_select is not None
+                and n_features_to_select != min_features
+            ):
+                raise ValueError(
+                    "min_features and n_features_to_select must match when both are provided."
+                )
+            n_features_to_select = min_features
+
         if self.predictors_result is None:
             raise RuntimeError("Call compute_predictors() before run_feature_selection().")
         if self.feature_extraction_result is None:
@@ -1052,6 +1079,7 @@ class MultitemporalAnalysis:
                 seed=seed,
                 max_samples=max_samples,
                 verbose=verbose,
+                scoring=scoring,
             ).fit()
             selected = rfe.get_selected_features()
             for lbl in self.period_order:
@@ -1087,6 +1115,7 @@ class MultitemporalAnalysis:
                 seed=seed,
                 max_samples=max_samples,
                 verbose=verbose,
+                scoring=scoring,
             ).fit()
             sel = rfe.get_selected_features()
             self.predictors_result['predictor_stacks'][lbl] = (
@@ -1253,9 +1282,11 @@ class MultitemporalAnalysis:
         )
         if rfe_config:
             rfe_kwargs = dict(rfe_config)
-            rfe_kwargs.setdefault('class_property', class_field)
-            rfe_kwargs.setdefault('verbose', verbose)
-            self.run_feature_selection(**rfe_kwargs)
+            rfe_enabled = rfe_kwargs.pop('enabled', True)
+            if rfe_enabled:
+                rfe_kwargs.setdefault('class_property', class_field)
+                rfe_kwargs.setdefault('verbose', verbose)
+                self.run_feature_selection(**rfe_kwargs)
         if run_separability:
             self.check_separability(
                 class_property=class_field,
