@@ -3,7 +3,6 @@ Module 2: Classification Scheme Manager
 
 Provides:
 - Data retrieval and preprocessing (non correction) from Google Earth Engine
-- Support for handling various satellite image collections. Currently supports Landsat 1-9, Sentinel-2, and NASA Harmonized Landsat Sentinel-2 (HLS v2.0) datasets.
 """
 import pandas as pd
 import random

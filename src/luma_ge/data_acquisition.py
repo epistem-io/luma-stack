@@ -3,7 +3,7 @@ Module 1: Data Acquisition
 
 Provides:
 - Data retrieval and preprocessing (non correction) from Google Earth Engine
-- Support for handling various satellite image collections. Currently supports Landsat 1-9, Sentinel-2, and NASA Harmonized Landsat Sentinel-2 (HLS v2.0) datasets.
+- Support for handling various satellite image collections. Currently supports Landsat 1-9 and Sentinel-2 datasets.
 """
 import ee
 from datetime import datetime
@@ -186,35 +186,6 @@ class Reflectance_Data:
             'sensor': 'S2',
             'description': 'Sentinel-2 Level-1C Top-of-Atmosphere (Harmonized)',
         }
-    }
-    #Define NASA Harmonized Landsat Sentinel-2 (HLS v2.0) datasets (2013-present, 30m MGRS grid)
-    #alternative solution to sentinel for multitemporal analysis
-    HLS_DATASETS = {
-        'HLS': {
-            'l30_collection': 'NASA/HLS/HLSL30/v002',
-            's30_collection': 'NASA/HLS/HLSS30/v002',
-            'cloud_property': 'CLOUD_COVERAGE',
-            'type': 'hls_merged',
-            'sensor': 'HLS',
-            'start_date': '2013-04-01',
-            'description': 'NASA Harmonized Landsat Sentinel-2 (HLSL30 + HLSS30 v2.0, 30m)',
-        },
-        'HLS_L30': {
-            'collection': 'NASA/HLS/HLSL30/v002',
-            'cloud_property': 'CLOUD_COVERAGE',
-            'type': 'hls_l30',
-            'sensor': 'HLS_L30',
-            'start_date': '2013-04-01',
-            'description': 'NASA Harmonized Landsat-8/9 OLI Surface Reflectance (HLSL30 v2.0, 30m)',
-        },
-        'HLS_S30': {
-            'collection': 'NASA/HLS/HLSS30/v002',
-            'cloud_property': 'CLOUD_COVERAGE',
-            'type': 'hls_s30',
-            'sensor': 'HLS_S30',
-            'start_date': '2015-11-28',
-            'description': 'NASA Harmonized Sentinel-2 MSI Surface Reflectance (HLSS30 v2.0, 30m)',
-        },
     }
     # Roy et al. (2016, RSE 185:57-70) Table 2 Reduced Major Axis (RMA) coefficients
     # transforming Landsat TM/ETM+ (L4/L5/L7) Surface Reflectance to OLI (L8/L9) SR:
@@ -1292,187 +1263,7 @@ class Reflectance_Data:
             'detailed_stats_computed': compute_detailed_stats
         }
 
-    # HLS v2.0 (Harmonized Landsat Sentinel-2) & Cross-Sensor Harmonization
-    #support both Landsat and Sentinel-2
-    #cloud mask for HLS
-    def mask_hls_fmask(self, image: ee.Image, mask_high_aerosol: bool = True) -> ee.Image:
-        """
-        Mask clouds, cloud adjacency, cloud shadows, snow/ice, and optionally high
-        aerosol in NASA HLS v2.0 imagery (`HLSL30` and `HLSS30`) using the `Fmask` band.
-
-        Bit layout of `Fmask`:
-        - Bit 0: Cirrus
-        - Bit 1: Cloud
-        - Bit 2: Adjacent to cloud/shadow
-        - Bit 3: Cloud shadow
-        - Bit 4: Snow/ice
-        - Bits 6-7: Aerosol level (`11` = 3 = high aerosol)
-        """
-        qa = image.select('Fmask')
-        cirrus = qa.bitwiseAnd(1 << 0).eq(0)
-        cloud = qa.bitwiseAnd(1 << 1).eq(0)
-        adj_cloud = qa.bitwiseAnd(1 << 2).eq(0)
-        shadow = qa.bitwiseAnd(1 << 3).eq(0)
-        snow = qa.bitwiseAnd(1 << 4).eq(0)
-
-        mask = cirrus.And(cloud).And(adj_cloud).And(shadow).And(snow)
-        if mask_high_aerosol:
-            low_med_aerosol = qa.rightShift(6).bitwiseAnd(3).neq(3)
-            mask = mask.And(low_med_aerosol)
-
-        return ee.Image(image.updateMask(mask).copyProperties(image, image.propertyNames()))
-    #rename HLS bands according to Luma name conventions
-    def rename_hls_bands(self, image: ee.Image, hls_type: str = 'HLS_L30') -> ee.Image:
-        """
-        Select and rename NASA HLS v2.0 optical bands to standardized semantic names:
-        `['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']`.
-
-        - `HLS_L30` (Landsat 8/9 OLI): `['B2', 'B3', 'B4', 'B5', 'B6', 'B7']`
-        - `HLS_S30` (Sentinel-2 MSI): `['B2', 'B3', 'B4', 'B8A', 'B11', 'B12']`
-        """
-        target_names = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
-        if hls_type == 'HLS_L30':
-            src_bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7']
-        elif hls_type == 'HLS_S30':
-            src_bands = ['B2', 'B3', 'B4', 'B8A', 'B11', 'B12']
-        else:
-            raise ValueError(f"Unsupported hls_type '{hls_type}'. Expected 'HLS_L30' or 'HLS_S30'.")
-
-        renamed = image.select(src_bands, target_names)
-        return ee.Image(renamed.copyProperties(image, image.propertyNames()))
-    #scale factor for HLS
-    def apply_hls_scale_factors(self, image: ee.Image) -> ee.Image:
-        """
-        Apply the NASA HLS v2.0 surface reflectance scale factor (`0.0001`).
-
-        Note: In Google Earth Engine, `NASA/HLS/HLSL30/v002` and `NASA/HLS/HLSS30/v002`
-        optical bands are stored with a scale factor of `0.0001` (or pre-scaled float
-        in some GEE catalog views). If `multiply(0.0001)` is requested via
-        `scale_reflectance=True` in `get_hls_optical_data`, this converts integer DN
-        to `[0.0, 1.0]` surface reflectance.
-        """
-        scaled = image.multiply(0.0001).toFloat()
-        return ee.Image(scaled.copyProperties(image, image.propertyNames()))
-    #core function to retrieve HLS data
-    def get_hls_optical_data(
-        self,
-        aoi,
-        start_date,
-        end_date,
-        dataset: str = 'HLS',
-        cloud_cover: int = 30,
-        mask_high_aerosol: bool = True,
-        scale_reflectance: bool = False,
-        verbose: bool = True,
-        compute_detailed_stats: bool = True,
-    ):
-        """
-        Retrieve a filtered, Fmask-masked, and band-standardized NASA Harmonized
-        Landsat Sentinel-2 (HLS v2.0) collection (`HLS`, `HLS_L30`, or `HLS_S30`).
-
-        Parameters
-        ----------
-        aoi : ee.Geometry or ee.FeatureCollection
-            Area of interest (must not be None).
-        start_date, end_date : int or str
-            Date bounds (`YYYY` or `YYYY-MM-DD`). Must not end before `2013-04-01`
-            (`2015-11-28` for `HLS_S30`).
-        dataset : str, optional
-            One of `'HLS'` (merged L30 + S30), `'HLS_L30'`, or `'HLS_S30'`. Default `'HLS'`.
-        cloud_cover : int, optional
-            Maximum `CLOUD_COVERAGE` percentage (0-100). Default `30`.
-        mask_high_aerosol : bool, optional
-            Mask pixels with high aerosol (`Fmask` bits 6-7 == 3). Default `True`.
-        scale_reflectance : bool, optional
-            Multiply optical bands by `0.0001` to convert DN to `[0, 1]` reflectance.
-            Default `True`.
-        verbose : bool, optional
-            Log collection details. Default `True`.
-        compute_detailed_stats : bool, optional
-            Compute detailed collection statistics. Default `True`.
-
-        Returns
-        -------
-        tuple : (ee.ImageCollection, dict)
-            Pre-processed collection with bands `['BLUE','GREEN','RED','NIR','SWIR1','SWIR2']`
-            and metadata/statistics dictionary.
-        """
-        if aoi is None:
-            raise ValueError("aoi must not be None — provide an ee.Geometry or ee.FeatureCollection.")
-
-        if dataset not in self.HLS_DATASETS:
-            raise ValueError(f"dataset must be one of {list(self.HLS_DATASETS.keys())}, got '{dataset}'")
-
-        start_date = parse_date_input(start_date, is_start=True)
-        end_date = parse_date_input(end_date, is_start=False)
-        config = self.HLS_DATASETS[dataset]
-
-        if end_date < config['start_date']:
-            raise ValueError(
-                f"{dataset} is only available from {config['start_date']} onward "
-                f"(requested: {start_date} to {end_date}). Use Landsat 4-7 for earlier periods."
-            )
-
-        def _prepare_subcollection(col_id: str, hls_type: str):
-            init_col = (
-                ee.ImageCollection(col_id)
-                .filterBounds(aoi)
-                .filterDate(start_date, end_date)
-            )
-            filtered = (
-                init_col
-                .filter(ee.Filter.lt(config['cloud_property'], cloud_cover))
-                .limit(MAX_COLLECTION_SIZE)
-                .map(lambda img: self.mask_hls_fmask(img, mask_high_aerosol=mask_high_aerosol))
-                .map(lambda img: self.rename_hls_bands(img, hls_type=hls_type))
-            )
-            if scale_reflectance:
-                filtered = filtered.map(lambda img: self.apply_hls_scale_factors(img))
-            return init_col, filtered
-
-        if dataset == 'HLS':
-            init_l30, col_l30 = _prepare_subcollection(config['l30_collection'], 'HLS_L30')
-            init_s30, col_s30 = _prepare_subcollection(config['s30_collection'], 'HLS_S30')
-            initial_collection = init_l30.merge(init_s30)
-            collection = col_l30.merge(col_s30).limit(MAX_COLLECTION_SIZE)
-        elif dataset == 'HLS_L30':
-            initial_collection, collection = _prepare_subcollection(config['collection'], 'HLS_L30')
-        else:
-            initial_collection, collection = _prepare_subcollection(config['collection'], 'HLS_S30')
-
-        stats_object = Reflectance_Stats()
-        hls_props = [config['cloud_property'], 'system:time_start', 'system:index']
-        initial_stats = stats_object.get_collection_statistics(
-            initial_collection,
-            compute_detailed_stats,
-            cloud_property=config['cloud_property'],
-            stats_properties=hls_props,
-        )
-        filtered_stats = stats_object.get_collection_statistics(
-            collection,
-            compute_detailed_stats,
-            cloud_property=config['cloud_property'],
-            stats_properties=hls_props,
-        )
-
-        if verbose:
-            self.logger.info(f"Retrieved {config['description']} for {start_date} to {end_date}")
-
-        collection = collection.set({
-            'query_start_date': str(start_date),
-            'query_end_date': str(end_date),
-        })
-
-        return collection, {
-            'dataset': config['description'],
-            'sensor': config['sensor'],
-            'date_range_requested': f"{start_date} to {end_date}",
-            'cloud_cover_threshold': cloud_cover,
-            'collection_type': dataset,
-            'initial_collection': initial_stats,
-            'filtered_collection': filtered_stats,
-            'detailed_stats_computed': compute_detailed_stats,
-        }
+    # Cross-Sensor Harmonization (Roy et al. 2016)
     # Cross-sensor spectral bandpass (SRF) harmonization: Landsat TM/ETM+ -> OLI
     def apply_landsat_harmonization(self, image: ee.Image, sensor_type: str) -> ee.Image:
         """
@@ -1529,15 +1320,6 @@ class Reflectance_Data:
             .addBands(harmonized, bands, True)
             .copyProperties(image, image.propertyNames())
         )
-
-    def apply_brdf_harmonization(self, image: ee.Image, sensor_type: str) -> ee.Image:
-        """
-        Deprecated alias for :meth:`apply_landsat_harmonization`.
-
-        Retained for backwards compatibility; applies Roy et al. (2016, *RSE* 185)
-        Table 2 RMA cross-sensor spectral bandpass harmonization (not BRDF).
-        """
-        return self.apply_landsat_harmonization(image, sensor_type)
     #new function
     #entry point for multitemporal anlaysis
     def get_multitemporal_optical_data(
@@ -1555,8 +1337,8 @@ class Reflectance_Data:
         """
         Acquire optical image collections across N >= 2 mapping periods.
 
-        Supports any mix of Landsat (`L1_RAW`..`L9_SR`), Sentinel-2 (`S2_SR`, `S2_TOA`, `S2`),
-        and NASA HLS (`HLS`, `HLS_L30`, `HLS_S30`). Optionally applies Roy et al. (2016)
+        Supports any mix of Landsat (`L1_RAW`..`L9_SR`) and Sentinel-2 (`S2_SR`, `S2_TOA`, `S2`).
+        Optionally applies Roy et al. (2016)
         TM/ETM+ -> OLI spectral adjustment, BRDF c-factor normalization (`BRDF_Correction`),
         and SCSc topographic correction (`Topographic_Correction`).
 
@@ -1574,7 +1356,7 @@ class Reflectance_Data:
             Default `True`.
         apply_brdf : bool, optional
             Apply `BRDF_Correction` to Landsat 4-9 and Sentinel-2 collections.
-            Skipped automatically for HLS (already NBAR) and Landsat 1-3 MSS.
+            Skipped automatically for Landsat 1-3 MSS.
             Default `False`.
         apply_topo_correction : bool, optional
             Apply `Topographic_Correction` (SCSc) to collections (except MSS).
@@ -1700,24 +1482,10 @@ class Reflectance_Data:
                     )
                 if apply_topo_correction and topo_corrector is not None:
                     col = topo_corrector.correct_collection(col, dem=dem, scale=10, band_list=topo_corrector.S2_OPTICAL_BANDS, verbose=verbose)
-
-            elif sensor_key in self.HLS_DATASETS:
-                col, stats = self.get_hls_optical_data(
-                    aoi=aoi,
-                    start_date=start_d,
-                    end_date=end_d,
-                    dataset=sensor_key,
-                    cloud_cover=cloud_cover,
-                    verbose=verbose,
-                    compute_detailed_stats=compute_detailed_stats,
-                )
-                # Note: HLS is already NBAR BRDF-normalized; only apply topo correction if requested
-                if apply_topo_correction and topo_corrector is not None:
-                    col = topo_corrector.correct_collection(col, dem=dem, scale=30, verbose=verbose)
             else:
                 raise ValueError(
                     f"Unsupported sensor '{sensor_key}' for period '{label}'. "
-                    f"Supported: {list(self.OPTICAL_DATASETS.keys()) + list(self.S2_DATASETS.keys()) + list(self.HLS_DATASETS.keys())}"
+                    f"Supported: {list(self.OPTICAL_DATASETS.keys()) + list(self.S2_DATASETS.keys())}"
                 )
 
             if hasattr(col, 'set'):
@@ -2538,7 +2306,7 @@ class final_Image:
         """Return known standardized optical band names for a sensor key."""
         if sensor_key in ('L8_SR', 'L9_SR'):
             return ['AEROSOL', 'BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
-        if sensor_key in ('L4_SR', 'L5_SR', 'L7_SR', 'HLS', 'HLS_L30', 'HLS_S30'):
+        if sensor_key in ('L4_SR', 'L5_SR', 'L7_SR'):
             return ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
         if sensor_key in ('S2_SR', 'S2_TOA', 'S2'):
             return [
@@ -2572,7 +2340,7 @@ class final_Image:
         Cross-sensor harmonization steps performed when ``harmonize_sensors=True``:
         1. Drops ``'AEROSOL'`` from Landsat 8/9 composites when ``drop_aerosol=True``.
         2. Scales ``S2_SR`` composites (`0-10000` DN) to `[0, 1]` surface reflectance
-           when paired with reflectance-scaled datasets (Landsat SR, HLS, `S2_TOA`).
+           when paired with reflectance-scaled datasets (Landsat SR, `S2_TOA`).
         3. Aliases Landsat 1-3 MSS ``'NIR2'`` (0.8-1.1 um) -> ``'NIR'`` when paired
            with non-MSS sensors.
         4. Computes the ordered ``common_bands`` intersection across all periods and
@@ -2623,7 +2391,7 @@ class final_Image:
             s not in ('L1_RAW', 'L2_RAW', 'L3_RAW') for s in sensor_by_period.values() if s is not None
         )
         has_reflectance_sensor = any(
-            s in ('L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR', 'HLS', 'HLS_L30', 'HLS_S30', 'S2_TOA')
+            s in ('L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR', 'S2_TOA')
             for s in sensor_by_period.values() if s is not None
         )
 

@@ -388,7 +388,7 @@ class sensor_detector:
         s = sensor_hint.strip().upper()
         if any(token in s for token in ["SENTINEL", "S2", "COPERNICUS/S2", "MSI"]):
             return "SENTINEL"
-        if any(token in s for token in ["LANDSAT", "HLS", "LC08", "LC09", "LE07", "LT05", "LT04",
+        if any(token in s for token in ["LANDSAT", "LC08", "LC09", "LE07", "LT05", "LT04",
                                         "LM01", "LM02", "LM03", "L8", "L9", "L7", "L5", "L4", "L1", "L2", "L3"]):
             return "LANDSAT"
         return "UNKNOWN"
@@ -819,14 +819,10 @@ class predictor_catalog:
             disabled = False
 
             # Sensor compatibility check
-            is_hls = "HLS" in str(sensor or "").upper()
             if item_sensor != "ALL" and item_sensor != sensor_norm:
-                if is_hls and meta.get("type") == "radar":
-                    pass
-                else:
-                    is_avail = False
-                    disabled = True
-                    reason = meta.get("sensor_note", f"Requires {item_sensor} sensor")
+                is_avail = False
+                disabled = True
+                reason = meta.get("sensor_note", f"Requires {item_sensor} sensor")
 
             # Temporal range check
             if is_avail and "min_date" in meta and end_dt:
@@ -935,7 +931,7 @@ class SpectralCalculator:
     Migrated from Streamlit UI to follow clean architecture patterns.
     Enhanced to support dynamic sensor band mapping (Red-Edge, Thermal) and sensor-aware availability.
     """
-    
+    #initialize spectral calculator class
     def __init__(self):
         """
         Initialize the spectral calculator backend.
@@ -984,7 +980,7 @@ class SpectralCalculator:
         }
         
         self.calculated_count = 0
-    
+    #function to retrieve available indices
     def get_available_indices(
         self,
         sensor: Optional[str] = None,
@@ -1046,7 +1042,7 @@ class SpectralCalculator:
         except Exception as e:
             logger.error(f"Failed to get available indices: {str(e)}")
             return {}
-    
+    #helper for index which contain coefficient
     def get_index_coefficients(self, index_name: str) -> Dict[str, float]:
         """
         Get default coefficient values for a spectral index.
@@ -1216,7 +1212,7 @@ class SpectralCalculator:
             params.update(base_params)
 
         return params
-
+    #function to calculate index on a single image (ee image)
     def calculate_indices(
         self,
         image: ee.Image,
@@ -1287,7 +1283,7 @@ class SpectralCalculator:
         except Exception as e:
             logger.error(f"Failed to calculate spectral indices on single image: {str(e)}")
             return None
-
+    #function to calculate index across image collection
     def calculate_indices_with_collection(
         self, 
         collection: ee.ImageCollection, 

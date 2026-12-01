@@ -1134,7 +1134,7 @@ class MultitemporalAnalysis:
         }
         return self.rfe_result
     
-    #executor for core classification
+    #executor for core classification workflow
     def run_classification(
         self,
         class_property: str = 'class_id',

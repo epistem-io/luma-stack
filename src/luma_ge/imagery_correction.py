@@ -392,7 +392,6 @@ class BRDF_Correction:
     """
     Bidirectional Reflectance Distribution Function (BRDF) c-factor normalisation
     for Landsat (4–9) and Sentinel-2 surface reflectance imagery.
-
     Implements the MODIS RossThick–LiSparse-Reciprocal (RTLSR) c-factor method of
     Roy et al. (2016b, 2017) and Lucht et al. (2000) to normalise surface reflectance
     to Nadir BRDF-Adjusted Reflectance (NBAR):
@@ -402,22 +401,6 @@ class BRDF_Correction:
 
     where ``K_vol`` is the Ross-Thick volumetric kernel and ``K_geo`` is the
     Li-Sparse-Reciprocal geometric kernel (``h/b = 2``, ``b/r = 1``).
-
-    EECU Optimisations (Google Earth Engine)
-    ----------------------------------------
-    - Extracts the actual tilted scene corners from ``image.geometry()`` (handling
-      both tilted Landsat parallelograms and axis-aligned Sentinel-2 MGRS tiles
-      without axis-aligned ``bounds()`` distortion or division-by-zero slopes).
-    - Computes across-swath view zenith analytically via cosine-latitude weighted
-      point-to-line distance on ``pixelLonLat()`` rather than two expensive
-      ``ee.FeatureCollection.distance(1e6)`` rasterisations per scene.
-    - Uses unsigned ``viewZen`` with a 180° ``viewAz`` flip across nadir so both
-      Ross-Thick and Li-Sparse-Reciprocal kernels handle backscatter and forward
-      scatter symmetrically.
-    - Vectorises ``f_iso``, ``f_vol``, and ``f_geo`` into multi-band constant images
-      so all optical bands are adjusted in a single server-side pass; when
-      ``normalize_sun_zenith=True``, the target geometry (``viewZen=0`` and
-      latitude-dependent HLS ``sunZenOut``) is evaluated as per-scene scalars.
 
     References
     ----------
@@ -430,12 +413,21 @@ class BRDF_Correction:
       Examination of Sentinel-2A multi-spectral instrument (MSI) reflectance
       anisotropy and the suitability of a general method to normalize MSI
       reflectance to nadir BRDF adjusted reflectance.
-      *Remote Sensing of Environment*, 198, 453–470.
+      *Remote Sensing of Environment*, 199, 25–38. https://doi.org/10.1016/j.rse.2017.06.019
+    - Roy, D.P., Li, Z. & Zhang, H.K. (2017).
+      Adjustment of Sentinel-2 Multi-Spectral Instrument (MSI) Red-Edge Band Reflectance to
+      Nadir BRDF Adjusted Reflectance (NBAR) and Quantification of Red-Edge Band BRDF Effects.
+      *Remote Sensing*, 9(12), 1325. https://doi.org/10.3390/rs9121325
+    - Claverie, M., Ju, J., Masek, J.G., Dungan, J.L., Vermote, E.F., Roger, J.-C.,
+      Skakun, S.V. & Justice, C. (2018). The Harmonized Landsat and Sentinel-2 surface
+      reflectance data set. *Remote Sensing of Environment*, 219, 145–161.
+      https://doi.org/10.1016/j.rse.2018.09.002 (NASA HLS Product User Guide 6th-order
+      latitude solar zenith angle polynomial).
     - Lucht, W., Schaaf, C.B. & Strahler, A.H. (2000). An algorithm for the retrieval
       of albedo from space using semiempirical BRDF models. *IEEE TGRS*, 38(2), 977–998.
-    - Zhang, H.K., Roy, D.P. & Kovalskyy, V. (2016). Optimal solar geometry definition
-      for global long-term Landsat time-series bidirectional reflectance normalization.
-      *IEEE TGRS*, 54(3), 1410–1418.
+    - Poortinga, A. et al. (2019). Mapping plantations in Myanmar by fusing Landsat-8,
+      Sentinel-2 and Sentinel-1 data along with systematic error quantification.
+      *Remote Sensing*, 11(7), 831. https://doi.org/10.3390/rs11070831 (B8A / RED_EDGE4 parameters).
     """
     # Default satellite half-swath view zenith angles (degrees)
     MAX_SATELLITE_ZENITH: float = 7.5        # Landsat 4-9 (TM/ETM+/OLI)
@@ -454,7 +446,9 @@ class BRDF_Correction:
         'RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2'
     ]
 
-    # Fixed global MODIS RTLSR parameters (f_iso, f_geo, f_vol) from Roy et al. (2016, 2017)
+    #Fixed global MODIS RTLSR parameters (f_iso, f_geo, f_vol) from Roy et al. (2016, 2017)
+    #table 5 https://doi.org/10.1016/j.rse.2016.01.023 (landsat)
+    #table 3 https://doi.org/10.3390/rs9121325 (Sentinel 2 red edge 1-3)
     BAND_COEFFICIENTS: Dict[str, Dict[str, float]] = {
         'BLUE':      {'f_iso': 0.0774, 'f_geo': 0.0079, 'f_vol': 0.0372},
         'GREEN':     {'f_iso': 0.1306, 'f_geo': 0.0178, 'f_vol': 0.0580},
@@ -621,9 +615,9 @@ class BRDF_Correction:
     @staticmethod
     def compute_sun_zen_out(geometry: ee.Geometry) -> ee.Number:
         """
-        Compute the NASA HLS / Zhang et al. (2016) optimal target solar zenith
-        angle (in radians) as a 6th-order polynomial of scene center latitude
-        in **degrees** (``coordinates().get(1)``).
+        Compute the NASA HLS (Claverie et al., 2018; HLS Product User Guide)
+        date-independent target solar zenith angle (in radians) as a 6th-order
+        polynomial of scene center latitude in **degrees** (``coordinates().get(1)``).
 
         Parameters
         ----------
@@ -915,8 +909,9 @@ class BRDF_Correction:
             ``BRDF_Correction.S2_OPTICAL_BANDS`` to also correct Sentinel-2 Red-Edge bands.
         normalize_sun_zenith : bool, optional
             If ``True`` (default), normalises both viewing angle (``viewZen=0``)
-            and solar zenith to the NASA HLS / Zhang et al. (2016) latitude-dependent
-            optimal angle ``sunZenOut`` (evaluated as per-scene scalars for lower EECU).
+            and solar zenith to the NASA HLS (Claverie et al., 2018; HLS Product
+            User Guide) latitude-dependent target angle ``sunZenOut`` (evaluated
+            as per-scene scalars for lower EECU).
             If ``False``, performs view-angle-only normalisation using each pixel's
             observed ``sunZen``.
         max_satellite_zenith : float, optional

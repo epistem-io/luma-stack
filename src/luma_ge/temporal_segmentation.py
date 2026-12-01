@@ -27,9 +27,8 @@ logger = logging.getLogger(__name__)
 
 #Supported 30m harmonized sensors for LandTrendr FTV temporal segmentation
 #define all supported sensors as a frozenset for fast membership testing
-SUPPORTED_LT_SENSORS = frozenset({'L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR','HLS', 'HLS_L30', 'HLS_S30'})
-HLS_SENSOR_KEYS = frozenset({'HLS', 'HLS_L30', 'HLS_S30'})
-#optical bands (30m) present across Landsat 4-9 SR and HLS v2.0
+SUPPORTED_LT_SENSORS = frozenset({'L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR'})
+#optical bands (30m) present across Landsat 4-9 SR
 LT_OPTICAL_BANDS: List[str] = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
 #Driver indices supported for LandTrendr breakpoint detection (inverted so disturbance > 0)
 DRIVER_INDEX_CHOICES = frozenset({'NBR', 'NDVI', 'NDMI'})
@@ -49,7 +48,6 @@ DEFAULT_LANDTRENDR_PARAMS: Dict[str, Any] = {
 
 # Sensor launch year floors for auto-padding continuous annual stacks
 _LANDSAT_SR_MIN_YEAR = 1984
-_HLS_MIN_YEAR = 2013
 
 #date parsing
 def parse_year(date_val: Any, is_start: bool) -> Tuple[int, str]:
@@ -86,13 +84,6 @@ def _sensors_for_landsat_year(year: int) -> List[str]:
     if year <= 2020:
         return ['L8_SR']
     return ['L8_SR', 'L9_SR']
-
-#configure sensor selection (HLS collection)
-def _sensor_for_hls_year(year: int) -> str:
-    """Return `'HLS_L30'` for 2013-2014 (pre-Sentinel-2) and merged `'HLS'` for 2015+."""
-    if year < _HLS_MIN_YEAR:
-        raise ValueError(f"NASA HLS v2.0 is unavailable before {_HLS_MIN_YEAR} (got {year}).")
-    return 'HLS_L30' if year < 2015 else 'HLS'
 
 
 def _compute_inverted_driver_band(image: ee.Image, driver_index: str = 'NBR') -> ee.Image:
@@ -208,7 +199,7 @@ class LandTrendr_fit:
             return {
                 'compatible': False,
                 'reason': (
-                    f"LandTrendr FTV temporal segmentation supports 30m Landsat SR (L4-L9) and HLS only; "
+                    f"LandTrendr FTV temporal segmentation supports 30m Landsat SR (L4-L9) only; "
                     f"unsupported sensor(s): {unsupported}."
                 ),
                 'unsupported_sensors': unsupported,
@@ -226,12 +217,11 @@ class LandTrendr_fit:
             ref_lbl = reference_period if reference_period in mmdd_by_period else period_order[-1]
             resolved_window = mmdd_by_period[ref_lbl]
 
-        all_hls = all(s in HLS_SENSOR_KEYS for s in sensors_by_period.values())
         min_target_year = min(target_year_by_period.values())
         max_target_year = max(target_year_by_period.values())
 
-        sensor_mode = 'hls' if (all_hls and min_target_year >= _HLS_MIN_YEAR) else 'landsat_harmonized'
-        launch_floor = _HLS_MIN_YEAR if sensor_mode == 'hls' else _LANDSAT_SR_MIN_YEAR
+        sensor_mode = 'landsat_harmonized'
+        launch_floor = _LANDSAT_SR_MIN_YEAR
         current_year = max_allowed_year if max_allowed_year is not None else datetime.date.today().year
         year_ceiling = max(current_year, max_target_year)
 
@@ -247,14 +237,6 @@ class LandTrendr_fit:
             if remaining > 0:
                 pad_fwd = min(remaining, max(0, year_ceiling - end_y))
                 end_y += pad_fwd
-            padded = True
-
-        if (end_y - start_y + 1) < min_years and sensor_mode == 'hls':
-            sensor_mode = 'landsat_harmonized'
-            launch_floor = _LANDSAT_SR_MIN_YEAR
-            needed = min_years - (end_y - start_y + 1)
-            pad_back = min(needed, max(0, start_y - launch_floor))
-            start_y -= pad_back
             padded = True
 
         years = list(range(start_y, end_y + 1))
@@ -296,47 +278,33 @@ class LandTrendr_fit:
         start_d = f"{year}-{s_mmdd}"
         end_d = f"{year}-{e_mmdd}"
 
-        if sensor_mode == 'hls':
-            hls_key = _sensor_for_hls_year(year)
-            col, _ = rd.get_hls_optical_data(
+        sensors = _sensors_for_landsat_year(year)
+        sub_cols: List[ee.ImageCollection] = []
+        for sensor_key in sensors:
+            c, _ = rd.get_optical_data(
                 aoi=aoi,
                 start_date=start_d,
                 end_date=end_d,
-                dataset=hls_key,
+                optical_data=sensor_key,
                 cloud_cover=cloud_cover,
                 verbose=False,
                 compute_detailed_stats=False,
             )
+            sensor_code = rd.OPTICAL_DATASETS[sensor_key]['sensor']
+            # Textbook physical order: BRDF -> SCSc Topo -> Cross-sensor bandpass (Roy et al. 2016 RMA)
+            if apply_brdf and brdf_corrector is not None:
+                c = brdf_corrector.correct_collection(c, verbose=False)
             if apply_topo_correction and topo_corrector is not None:
-                col = topo_corrector.correct_collection(col, dem=dem, scale=30, verbose=False)
-            merged_col = col.map(lambda img: img.select(LT_OPTICAL_BANDS).toFloat())
-        else:
-            sensors = _sensors_for_landsat_year(year)
-            sub_cols: List[ee.ImageCollection] = []
-            for sensor_key in sensors:
-                c, _ = rd.get_optical_data(
-                    aoi=aoi,
-                    start_date=start_d,
-                    end_date=end_d,
-                    optical_data=sensor_key,
-                    cloud_cover=cloud_cover,
-                    verbose=False,
-                    compute_detailed_stats=False,
-                )
-                sensor_code = rd.OPTICAL_DATASETS[sensor_key]['sensor']
-                if sensor_code in ('L4', 'L5', 'L7'):
-                    def _make_harm_fn(sc: str):
-                        return lambda img: rd.apply_brdf_harmonization(img, sc)
-                    c = c.map(_make_harm_fn(sensor_code))
-                if apply_brdf and brdf_corrector is not None:
-                    c = brdf_corrector.correct_collection(c, verbose=False)
-                if apply_topo_correction and topo_corrector is not None:
-                    c = topo_corrector.correct_collection(c, dem=dem, scale=30, verbose=False)
-                sub_cols.append(c.map(lambda img: img.select(LT_OPTICAL_BANDS).toFloat()))
+                c = topo_corrector.correct_collection(c, dem=dem, scale=30, verbose=False)
+            if sensor_code in ('L4', 'L5', 'L7'):
+                def _make_harm_fn(sc: str):
+                    return lambda img: rd.apply_landsat_harmonization(img, sc)
+                c = c.map(_make_harm_fn(sensor_code))
+            sub_cols.append(c.map(lambda img: img.select(LT_OPTICAL_BANDS).toFloat()))
 
-            merged_col = sub_cols[0]
-            for extra in sub_cols[1:]:
-                merged_col = merged_col.merge(extra)
+        merged_col = sub_cols[0]
+        for extra in sub_cols[1:]:
+            merged_col = merged_col.merge(extra)
 
         empty_img = (
             ee.Image.constant([0.0] * len(LT_OPTICAL_BANDS))
