@@ -16,7 +16,7 @@ import ee
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from .ee_config import ensure_ee_initialized
 
-# IMAGERY CORRECTION MODULES
+#IMAGERY CORRECTION MODULES
 logger = logging.getLogger(__name__)
 
 #core methods for topographic correction
@@ -43,13 +43,6 @@ class Topographic_Correction:
     - Bands that are not in ``band_list`` (e.g. thermal, QA) are passed through
       unchanged.
 
-    References
-    ----------
-    Soenen, S.A., Peddle, D.R. & Coburn, C.A. (2005). SCSc: A modified
-    Sun-Canopy-Sensor topographic correction in forested terrain.
-    *IEEE Transactions on Geoscience and Remote Sensing*, 43(9), 2148–2159.
-    https://doi.org/10.3390/rs11070831
-
     Example
     -------
     >>> tc = Topographic_Correction()
@@ -73,13 +66,8 @@ class Topographic_Correction:
 
     # Bands that receive topographic correction.
     # Landsat 4-9 SR and Sentinel-2 share these standardised names
-    DEFAULT_OPTICAL_BANDS: List[str] = [
-        'BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2'
-    ]
-    S2_OPTICAL_BANDS: List[str] = [
-        'BLUE', 'GREEN', 'RED', 'RED_EDGE1', 'RED_EDGE2',
-        'RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2'
-    ]
+    DEFAULT_OPTICAL_BANDS: List[str] = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
+    S2_OPTICAL_BANDS: List[str] = ['BLUE', 'GREEN', 'RED', 'RED_EDGE1', 'RED_EDGE2','RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2']
 
     def __init__(self, log_level: int = logging.INFO) -> None:
         """
@@ -97,7 +85,6 @@ class Topographic_Correction:
 
     # ------------------------------------------------------------------
     # Step 1: Define Illumination condition
-    # ------------------------------------------------------------------
     def compute_illumination_condition(
         self,
         image: ee.Image,
@@ -205,8 +192,6 @@ class Topographic_Correction:
 
     # ------------------------------------------------------------------
     # Step 2: Applied SCSc correction
-    # ------------------------------------------------------------------
-
     def apply_scsc_correction(
         self,
         image: ee.Image,
@@ -294,7 +279,6 @@ class Topographic_Correction:
 
     # -----------------------------------------------------------------
     # Step 3: Single-image convenience wrapper
-    # -----------------------------------------------------------------
     def correct_image(
         self,
         image: ee.Image,
@@ -337,8 +321,6 @@ class Topographic_Correction:
 
     # ------------------------------------------------------------------
     # Step 4: Collection-level wrapper
-    # ------------------------------------------------------------------
-
     def correct_collection(
         self,
         collection: ee.ImageCollection,
@@ -402,29 +384,8 @@ class BRDF_Correction:
     where ``K_vol`` is the Ross-Thick volumetric kernel and ``K_geo`` is the
     Li-Sparse-Reciprocal geometric kernel (``h/b = 2``, ``b/r = 1``).
 
-    References
+    Implementation Reference
     ----------
-    - Roy, D.P., Zhang, H.K., Ju, J., Gomez-Dans, J.L., Lewis, P.E., Schaaf, C.B.,
-      Sun, Q., Li, J., Huang, H. & Kovalskyy, V. (2016). A general method to
-      normalize Landsat reflectance data to nadir BRDF adjusted reflectance.
-      *Remote Sensing of Environment*, 176, 255–271.
-      https://doi.org/10.1016/j.rse.2016.01.023
-    - Roy, D.P., Li, J., Zhang, H.K., Yan, L., Huang, H. & Li, Z. (2017).
-      Examination of Sentinel-2A multi-spectral instrument (MSI) reflectance
-      anisotropy and the suitability of a general method to normalize MSI
-      reflectance to nadir BRDF adjusted reflectance.
-      *Remote Sensing of Environment*, 199, 25–38. https://doi.org/10.1016/j.rse.2017.06.019
-    - Roy, D.P., Li, Z. & Zhang, H.K. (2017).
-      Adjustment of Sentinel-2 Multi-Spectral Instrument (MSI) Red-Edge Band Reflectance to
-      Nadir BRDF Adjusted Reflectance (NBAR) and Quantification of Red-Edge Band BRDF Effects.
-      *Remote Sensing*, 9(12), 1325. https://doi.org/10.3390/rs9121325
-    - Claverie, M., Ju, J., Masek, J.G., Dungan, J.L., Vermote, E.F., Roger, J.-C.,
-      Skakun, S.V. & Justice, C. (2018). The Harmonized Landsat and Sentinel-2 surface
-      reflectance data set. *Remote Sensing of Environment*, 219, 145–161.
-      https://doi.org/10.1016/j.rse.2018.09.002 (NASA HLS Product User Guide 6th-order
-      latitude solar zenith angle polynomial).
-    - Lucht, W., Schaaf, C.B. & Strahler, A.H. (2000). An algorithm for the retrieval
-      of albedo from space using semiempirical BRDF models. *IEEE TGRS*, 38(2), 977–998.
     - Poortinga, A. et al. (2019). Mapping plantations in Myanmar by fusing Landsat-8,
       Sentinel-2 and Sentinel-1 data along with systematic error quantification.
       *Remote Sensing*, 11(7), 831. https://doi.org/10.3390/rs11070831 (B8A / RED_EDGE4 parameters).
@@ -445,8 +406,8 @@ class BRDF_Correction:
         'BLUE', 'GREEN', 'RED', 'RED_EDGE1', 'RED_EDGE2',
         'RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2'
     ]
-
-    #Fixed global MODIS RTLSR parameters (f_iso, f_geo, f_vol) from Roy et al. (2016, 2017)
+    #Fixed global MODIS RTLSR parameters (f_iso, f_geo, f_vol)
+    #check references for clarification:
     #table 5 https://doi.org/10.1016/j.rse.2016.01.023 (landsat)
     #table 3 https://doi.org/10.3390/rs9121325 (Sentinel 2 red edge 1-3)
     BAND_COEFFICIENTS: Dict[str, Dict[str, float]] = {
@@ -529,7 +490,6 @@ class BRDF_Correction:
 
     # ------------------------------------------------------------------
     # Step 1: Solar geometry (per-pixel observed + target HLS sunZenOut)
-    # ------------------------------------------------------------------
     def compute_sun_angles(
         self,
         date: ee.Date,
@@ -644,8 +604,7 @@ class BRDF_Correction:
         return deg.multiply(math.pi / 180.0).max(0.0).min(1.55)
 
     # ------------------------------------------------------------------
-    # Step 2: Sensor view geometry (EECU-optimized analytical distance)
-    # ------------------------------------------------------------------
+    # Step 2: Sensor view geometry
     def compute_view_angles(
         self,
         geometry: ee.Geometry,
@@ -751,7 +710,6 @@ class BRDF_Correction:
 
     # ------------------------------------------------------------------
     # Step 3: Ross-Thick (K_vol) & Li-Sparse-Reciprocal (K_geo) kernels
-    # ------------------------------------------------------------------
     def compute_kvol(
         self,
         sun_zen: ee.Image,
@@ -881,10 +839,7 @@ class BRDF_Correction:
 
     # ------------------------------------------------------------------
     # Step 4: Vectorised multi-band c-factor correction & single-image wrapper
-    # ------------------------------------------------------------------
-    def correct_image(
-        self,
-        image: ee.Image,
+    def correct_image(self, image: ee.Image,
         band_list: Optional[List[str]] = None,
         normalize_sun_zenith: bool = True,
         max_satellite_zenith: Optional[float] = None,
@@ -1052,11 +1007,11 @@ class BRDF_Correction:
 
 class PIF_Normalization:
     """
-    Unsupervised Pseudo-Invariant Feature (PIF) relative radiometric normalization
+    Pseudo-Invariant Feature (PIF) relative radiometric normalization
     between a historical/source composite and a baseline/reference composite.
 
     Follows the Google Earth Engine community tutorial (*Pseudo-Invariant Feature
-    Matching*) with production guards for Landsat Collection 2 SR / HLS / Sentinel-2:
+    Matching*) with production guards for Landsat Collection 2 SR and Sentinel-2:
 
     1. **Spectral Distance (``ee.Image.spectralDistance``):** Computes per-pixel
        spectral dissimilarity (``'sid'`` Spectral Information Divergence, ``'sam'``
@@ -1257,7 +1212,7 @@ class PIF_Normalization:
                 reducer=ee.Reducer.linearFit(),
                 geometry=geometry,
                 scale=scale,
-                maxPixels=max_pixels,
+                maxPixels=max_pixels, # type: ignore
                 bestEffort=True,
                 tileScale=tile_scale,
             )

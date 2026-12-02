@@ -67,7 +67,6 @@ luma-stack/
 │   │   ├── class Reflectance_Data
 │   │   │   ├── OPTICAL_DATASETS
 │   │   │   ├── S2_DATASETS
-│   │   │   ├── HLS_DATASETS
 │   │   │   ├── THERMAL_DATASETS
 │   │   │   ├── ROY2016_COEFFICIENTS
 │   │   │   ├── def __init__()
@@ -82,10 +81,6 @@ luma-stack/
 │   │   │   ├── def get_s2_optical_data()
 │   │   │   ├── def get_optical_data()
 │   │   │   ├── def get_thermal_bands()
-│   │   │   ├── def mask_hls_fmask()
-│   │   │   ├── def rename_hls_bands()
-│   │   │   ├── def apply_hls_scale_factors()
-│   │   │   ├── def get_hls_optical_data()
 │   │   │   ├── def apply_brdf_harmonization()
 │   │   │   └── def get_multitemporal_optical_data()
 │   │   ├── class Reflectance_Stats

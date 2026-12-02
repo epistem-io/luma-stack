@@ -8,7 +8,7 @@ This guide summarizes the end-to-end architecture, data flow, and API usage for 
 
 ```mermaid
 flowchart TD
-    A["Periods Config (N >= 2)<br/>PeriodConfig(label, start_date, end_date, sensor)"] --> B["Module 1 & Correction<br/>Reflectance_Data.get_multitemporal_optical_data()<br/>BRDF_Correction + Topographic_Correction + Roy 2016 + HLS"]
+    A["Periods Config (N >= 2)<br/>PeriodConfig(label, start_date, end_date, sensor)"] --> B["Module 1 & Correction<br/>Reflectance_Data.get_multitemporal_optical_data()<br/>BRDF_Correction + Topographic_Correction + Roy 2016"]
     B --> C["Cross-Sensor Composite & Harmonization<br/>final_Image.get_multitemporal_composites()<br/>Drop AEROSOL, S2 DN->SR, MSS NIR2->NIR, common_bands, CDF histogram_match"]
     C --> D["Module 3: Training Validation<br/>SyncTrainData.LoadMultitemporalTrainData()"]
 
@@ -51,8 +51,8 @@ The pipeline generalizes cleanly to **$N \ge 2$ chronologically ordered periods*
 1. **Topographic & BRDF Correction (`src/luma_ge/imagery_correction.py`)**:
    - `Topographic_Correction`: Sun-Canopy-Sensor + C (SCSc) terrain illumination correction using NASADEM (or custom DEM), masked above `sun_zenith_threshold` (default `75°`).
    - `BRDF_Correction`: MODIS RossThick–LiSparse c-factor BRDF normalization (Roy et al., 2016 / Poortinga et al., 2018) supporting both 6-band Landsat and 10-band Sentinel-2, computing sun angles dynamically from `system:time_start` and preserving scene metadata via `copyProperties`.
-2. **Supported Sensors & NASA HLS v2.0 (`src/luma_ge/data_acquisition.py`)**:
-   - Supports Landsat (`L1_RAW`–`L9_SR`), Sentinel-2 (`S2_SR`, `S2_TOA`), and **NASA HLS v2.0** (`HLS`, `HLS_L30`, `HLS_S30` from `2013-04-01` onward with unified `Fmask` masking and `0.0001` reflectance scaling).
+2. **Supported Sensors (`src/luma_ge/data_acquisition.py`)**:
+   - Supports Landsat (`L1_RAW`–`L9_SR`) and Sentinel-2 (`S2_SR`, `S2_TOA`).
    - `L4_SR`, `L5_SR`, `L7_SR` optionally receive **Roy et al. (2016) OLS TM/ETM+ → OLI** harmonization (`harmonize_landsat=True`).
    - In multitemporal composites, `AEROSOL` is automatically dropped from `L8_SR`/`L9_SR`, raw `S2_SR` (`0–10000` DN) is scaled to `[0, 1]`, and MSS (`L1_RAW`–`L3_RAW`) `NIR2` is aliased to `NIR`.
 3. **CDF Histogram Matching (`final_Image.histogram_match`)**:
@@ -93,8 +93,8 @@ from luma_ge import PeriodConfig, MultitemporalAnalysis, consistency_analysis
 mt = MultitemporalAnalysis(
     aoi=aoi,
     periods=[
-        PeriodConfig("historical", 2015, 2015, "HLS_L30", cloud_cover=40),
-        PeriodConfig("baseline", 2025, 2025, "HLS", cloud_cover=30),
+        PeriodConfig("historical", 2015, 2015, "L8_SR", cloud_cover=40),
+        PeriodConfig("baseline", 2025, 2025, "L9_SR", cloud_cover=30),
     ],
     reference_period="baseline",
     apply_brdf=True,
@@ -131,7 +131,7 @@ Call each step individually (`Reflectance_Data.get_multitemporal_optical_data` �
 
 ### Phase 8 Additions (Main Merge: `predictor_improvements` + `rfe_update`)
 - **Collection Date Metadata Stamping (`data_acquisition.py`)**:
-  - `get_hls_optical_data` and `get_multitemporal_optical_data` stamp `.set({'query_start_date': ..., 'query_end_date': ...})` on every returned `ee.ImageCollection`.
+  - `get_multitemporal_optical_data` stamps `.set({'query_start_date': ..., 'query_end_date': ...})` on every returned `ee.ImageCollection`.
 - **Multitemporal Predictor Availability (`predictor.py`)**:
   - `predictor_catalog.check_multitemporal_availability(periods) -> dict`: evaluates predictor availability across $N \ge 2$ periods and marks a predictor `available=True` only when available in **every** period (populating `unavailable_periods: List[str]`).
 - **Multitemporal Predictors (`predictor.py` & `multitemporal.py`)**:
@@ -149,7 +149,7 @@ Call each step individually (`Reflectance_Data.get_multitemporal_optical_data` �
 ### Module 1 Opt-In Temporal Segmentation (`LandTrendr` FTV — `temporal_segmentation.py`)
 - **Dedicated Module (`src/luma_ge/temporal_segmentation.py`)**:
   - `LandTrendrCompositor` delegates per-year frame creation directly to `Reflectance_Data` and `final_Image` (zero duplicated acquisition logic) and runs GEE's native `ee.Algorithms.TemporalSegmentation.LandTrendr` in Fitted-To-Vertex (`FTV`) mode.
-  - Supports 30 m harmonized sensors (`L4_SR`–`L9_SR` with Roy 2016 harmonization and `HLS` / `HLS_L30` / `HLS_S30`), automatically padding short spans to `min_years = 6` consecutive years while preserving custom `MM-DD` seasonal windows.
+  - Supports 30 m harmonized sensors (`L4_SR`–`L9_SR` with Roy 2016 harmonization), automatically padding short spans to `min_years = 6` consecutive years while preserving custom `MM-DD` seasonal windows.
   - Uses an inverted driver index (`-NBR` default, `-NDVI`, or `-NDMI`) so all 6 optical bands (`BLUE`, `GREEN`, `RED`, `NIR`, `SWIR1`, `SWIR2`) share identical temporal breakpoints, extracts target years via vertex linear interpolation (`extract_fitted_year`), and unmasks pixels with `< minObservationsNeeded` observations back to the raw median composite.
   - Skips post-FTV CDF `histogram_match` (`histogram_matched=False`), reserving CDF histogram matching for standard median composites.
 - **Entry Points & Exports**:

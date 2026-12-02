@@ -9,6 +9,7 @@ import ee
 import logging
 import datetime
 from typing import List, Optional, Dict, Any, Union, Set, Tuple, Callable, Sequence
+import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
@@ -177,7 +178,7 @@ class terrain_calculator:
             elevation = self.calculate_elevation(aoi, dem_source)
             if elevation is None:
                 logger.error("Failed to get elevation for slope calculation")
-                return None
+                return None # type: ignore
             
             # Calculate slope from elevation using Earth Engine's terrain algorithm
             # ee.Terrain.slope() uses the Horn (1981) algorithm for slope calculation
@@ -187,7 +188,7 @@ class terrain_calculator:
             
         except Exception as e:
             logger.error(f"Failed to calculate slope using {dem_source}: {str(e)}")
-            return None
+            return None # type: ignore
     #Calculate aspect from elevation data
     def calculate_aspect(self, aoi: ee.Geometry, dem_source: str = "NASADEM") -> ee.Image:
         """
@@ -226,7 +227,7 @@ class terrain_calculator:
             elevation = self.calculate_elevation(aoi, dem_source)
             if elevation is None:
                 logger.error("Failed to get elevation for aspect calculation")
-                return None
+                return None # type: ignore
             
             #Calculate aspect from elevation using Earth Engine's terrain algorithm
             #ee.Terrain.aspect() computes the compass direction of the steepest slope
@@ -236,7 +237,8 @@ class terrain_calculator:
             
         except Exception as e:
             logger.error(f"Failed to calculate aspect using {dem_source}: {str(e)}")
-            return None
+            return None # type: ignore
+
     def get_landform(self, aoi: ee.Geometry, landform_source: str = "ALOS") -> ee.Image:
         """
         Retrieve global landform classification data. Landform data describes the shape and structure of the terrain surface
@@ -285,8 +287,7 @@ class terrain_calculator:
                 f"Unsupported landform_source '{landform_source}'. "
                 f"Choose from: {list(LANDFORM_SOURCES.keys())}"
             )
-            return None
-
+            return None # type: ignore
         asset_id = LANDFORM_SOURCES[source_upper]
 
         try:
@@ -306,10 +307,10 @@ class terrain_calculator:
 
         except ee.EEException as e:
             logger.error(f"Earth Engine error retrieving landform ({landform_source}): {str(e)}")
-            return None
+            return None # type: ignore
         except Exception as e:
             logger.error(f"Failed to retrieve landform ({landform_source}): {str(e)}")
-            return None
+            return None # type: ignore
 
 #=================================== Sensor Identification & Predictor Catalog ===================================
 #core methods: detect sensor family for predictor calculation
@@ -449,7 +450,7 @@ class sensor_detector:
         if composite is not None:
             try:
                 bands = composite.bandNames().getInfo()
-                detected = cls.detect_sensor_from_bands(bands)
+                detected = cls.detect_sensor_from_bands(bands) # type: ignore
                 if detected != "UNKNOWN":
                     return detected
             except Exception as e:
@@ -461,7 +462,7 @@ class sensor_detector:
                 first_img = collection.first()
                 if first_img is not None:
                     bands = first_img.bandNames().getInfo()
-                    detected = cls.detect_sensor_from_bands(bands)
+                    detected = cls.detect_sensor_from_bands(bands) # type: ignore
                     if detected != "UNKNOWN":
                         return detected
             except Exception as e:
@@ -1359,7 +1360,7 @@ class SpectralCalculator:
             elif reducer_method == "min":
                 reduced_indices = indices_collection.min()
             
-            reduced_indices = reduced_indices.clip(aoi)
+            reduced_indices = reduced_indices.clip(aoi) # type: ignore
             
             if reduced_indices is not None:
                 band_count = reduced_indices.bandNames().size().getInfo()
@@ -1432,13 +1433,13 @@ class distance_calculator:
         into an `ee.Geometry` so `.buffer()` works reliably.
         """
         if hasattr(aoi, "geometry") and not hasattr(aoi, "buffer"):
-            return aoi.geometry()
+            return aoi.geometry() # type: ignore
         try:
             if isinstance(aoi, (ee.FeatureCollection, ee.Feature)):
                 return aoi.geometry()
         except TypeError:
             pass
-        return aoi
+        return aoi # type: ignore
 
     def _resolve_compute_scale(
         self,
@@ -1860,7 +1861,7 @@ class PredictorCalculation:
         detected_sensor = self.detect_sensor(sensor_hint=sensor, composite=composite, collection=collection)
 
         if not start_date or not end_date:
-            resolved_start, resolved_end = self._resolve_date_range({}, collection=collection, composite=composite)
+            resolved_start, resolved_end = self._resolve_date_range({}, collection=collection, composite=composite) 
             start_date = start_date or resolved_start
             end_date = end_date or resolved_end
 
@@ -1885,7 +1886,7 @@ class PredictorCalculation:
 
     #Input validation
     def validate_prerequisites(self, composite: ee.Image, aoi: ee.Geometry, 
-                             collection: ee.ImageCollection = None) -> Dict[str, Any]:
+                             collection: ee.ImageCollection = None) -> Dict[str, Any]: # type: ignore
         """
         Validate that required inputs are available for predictor computation.
         
@@ -1944,8 +1945,8 @@ class PredictorCalculation:
                 "warnings": []
             }
     def _resolve_date_range(self, predictor_config: Dict[str, Any],
-                            collection: ee.ImageCollection = None,
-                            composite: ee.Image = None):
+                            collection: Optional[ee.ImageCollection] = None,
+                            composite: Optional[ee.Image] = None):
         """
         Resolve the (start_date, end_date) selected in Module 1 / Step 1.
 
@@ -1968,8 +1969,8 @@ class PredictorCalculation:
                     "s": obj.get(start_key),
                     "e": obj.get(end_key),
                 }).getInfo()
-                if info.get("s") and info.get("e"):
-                    return str(info["s"]), str(info["e"])
+                if info.get("s") and info.get("e"): # type: ignore
+                    return str(info["s"]), str(info["e"]) # type: ignore
             except Exception as e:
                 logger.debug(f"Could not read date properties {start_key}/{end_key}: {e}")
             return None
@@ -2042,8 +2043,8 @@ class PredictorCalculation:
         return selected_s1, selected_palsar, remaining
 
     #core function: Compute Predictor
-    def compute_predictors(self, composite: ee.Image, aoi: ee.Geometry, predictor_config: Dict[str, Any], collection: ee.ImageCollection = None,
-                          progress_callback: callable = None, sensor: Optional[str] = None) -> Dict[str, Any]:
+    def compute_predictors(self, composite: ee.Image, aoi: ee.Geometry, predictor_config: Dict[str, Any], collection: ee.ImageCollection = None, # type: ignore
+                          progress_callback: Optional[Callable[..., Any]] = None, sensor: Optional[str] = None) -> Dict[str, Any]:
         """
         Compute predictors based on configuration using backend calculators.
         This method orchestrates the computation workflow:
@@ -2108,8 +2109,8 @@ class PredictorCalculation:
                 original_bands = composite
                 result["predictors"]["original_bands"] = original_bands
                 band_names = original_bands.bandNames().getInfo()
-                result["predictor_info"].append(f"Kanal Multispektral ({len(band_names)} band)")
-                logger.info(f"Added {len(band_names)} original multispectral bands")
+                result["predictor_info"].append(f"Kanal Multispektral ({len(band_names)} band)") # type: ignore
+                logger.info(f"Added {len(band_names)} original multispectral bands") # type: ignore
             except Exception as e:
                 error_msg = f"Failed to process original bands: {str(e)}"
                 result["errors"].append(error_msg)
@@ -2194,13 +2195,18 @@ class PredictorCalculation:
                     progress_callback(35, "Computing terrain metrics...")
                 
                 try:
-                    terrain_metrics = self.terrain_calc.calculate_terrain(aoi)
-                    if terrain_metrics is not None:
+                    elevation = self.terrain_calc.calculate_elevation(aoi)
+                    slope = self.terrain_calc.calculate_slope(aoi)
+                    aspect = self.terrain_calc.calculate_aspect(aoi)
+                    if elevation is not None and slope is not None and aspect is not None:
+                        terrain_metrics = elevation.addBands(slope).addBands(aspect)
                         result["predictors"]["terrain"] = terrain_metrics
                         result["predictor_info"].append("Data Topografi (3 band: Elevation, Slope, Aspect)")
                         logger.info("Successfully computed terrain metrics")
                     else:
-                        result["warnings"].append("Failed to compute terrain metrics")
+                        result["warnings"].append(
+                            "Failed to compute terrain metrics: elevation, slope, or aspect is unavailable"
+                        )
                 except Exception as e:
                     error_msg = f"Error computing terrain metrics: {str(e)}"
                     result["warnings"].append(error_msg)
@@ -2752,7 +2758,7 @@ class EECorrelationAnalysis:
             for i in range(len(corr_data)):
                 hover_row = []
                 for j in range(len(corr_data.columns)):
-                    if np.isnan(corr_data.iloc[i, j]):
+                    if pd.isna(corr_data.iloc[i, j]):
                         hover_row.append("N/A")
                     else:
                         hover_row.append(
@@ -2793,480 +2799,6 @@ class EECorrelationAnalysis:
         except Exception as e:
             logger.error(f"Failed to create visualization: {str(e)}")
             raise
-
-#=================================== Recursive Feature Elimination ===================================
-class RFEGEE:
-    """
-    Recursive Feature Elimination (RFE) using
-    Random Forest variable importance in Google Earth Engine.
-    Inspired by https://github.com/DanGeospatial/GEE_Wetland_Classification
-    """
-
-    def __init__(
-        self,
-        training_data: ee.FeatureCollection,
-        class_property: str,
-        features: List[str],
-        test_data: Optional[ee.FeatureCollection] = None,
-        n_features_to_select: Optional[int] = None,
-        step: Union[int, float] = 1,
-        adaptive: bool = False,
-        auto_select: bool = True,
-        n_trees: int = 50,
-        seed: int = 42,
-        track_accuracy: bool = False,
-        verbose: bool = True
-    ):
-        ensure_ee_initialized()
-
-        self.training_data = training_data
-        self.test_data = test_data
-        self.class_property = class_property
-        # Deduplicate features while preserving input order
-        self.features = list(dict.fromkeys(features))
-        self.n_features_to_select = (
-            n_features_to_select or max(1, len(self.features) // 2)
-        )
-        self.step = step
-        self.adaptive = adaptive
-        self.auto_select = auto_select
-        self.n_trees = n_trees
-        self.seed = seed
-        self.track_accuracy = track_accuracy
-        self.verbose = verbose
-
-        # Results
-        self.selected_features_ = None
-        self.best_features_ = None
-        self.best_accuracy_ = None
-        self.best_n_features_ = None
-        self.elimination_order_ = []
-        self.elimination_step_ = {}  # feature -> elimination round index
-        self.accuracy_history_ = []
-        self.n_features_history_ = []
-        self.feature_importance_history_ = []
-        self.feature_set_history_ = []
-
-        self._validate_inputs()
-
-    # Utilities
-    def _log(self, msg: str):
-        if self.verbose:
-            print(msg)
-        logger.info(msg)
-
-    # Function to validate input, log error if something happens
-    def _validate_inputs(self):
-        if not isinstance(self.training_data, ee.FeatureCollection):
-            raise TypeError("training_data must be ee.FeatureCollection")
-
-        if self.test_data is not None and not isinstance(self.test_data, ee.FeatureCollection):
-            raise TypeError("test_data must be ee.FeatureCollection or None")
-
-        if self.track_accuracy and self.test_data is None:
-            raise ValueError("test_data is required when track_accuracy=True")
-
-        if self.n_features_to_select < 1:
-            raise ValueError("n_features_to_select must be >= 1")
-
-        if self.n_features_to_select > len(self.features):
-            raise ValueError("n_features_to_select exceeds feature count")
-
-        if isinstance(self.step, (int, float)):
-            if self.step <= 0:
-                raise ValueError("step must be > 0")
-        else:
-            raise TypeError("step must be an integer or float")
-
-    # Prerequisites for implementation
-    # 1. Train classifier (RF)
-    def _train_classifier(self, feature_list: List[str]) -> ee.Classifier:
-        return ee.Classifier.smileRandomForest(
-            numberOfTrees=self.n_trees,
-            seed=self.seed
-        ).train(
-            features=self.training_data,
-            classProperty=self.class_property,
-            inputProperties=feature_list
-        )
-
-    # 2. Get variable importance AND optional accuracy in a single getInfo() call
-    def _get_importance_and_accuracy(
-        self, classifier: ee.Classifier, feature_list: List[str]
-    ) -> Tuple[Dict[str, float], Optional[float]]:
-        """
-        Retrieve feature importance (and optionally test accuracy) in a
-        single round-trip to the Earth Engine servers.
-        """
-        try:
-            if self.track_accuracy and self.test_data is not None:
-                accuracy_val = (
-                    self.test_data
-                    .classify(classifier)
-                    .errorMatrix(self.class_property, "classification")
-                    .accuracy()
-                )
-                result = ee.Dictionary({
-                    "explanation": classifier.explain(),
-                    "accuracy": accuracy_val,
-                }).getInfo()
-
-                explanation = result.get("explanation", {})
-                accuracy = result.get("accuracy")
-            else:
-                explanation = classifier.explain().getInfo()
-                accuracy = None
-
-            raw_importance = explanation.get("importance", {})
-            # Ensure every feature in feature_list has an importance score (default 0.0)
-            importance = {f: float(raw_importance.get(f, 0.0)) for f in feature_list}
-
-            return importance, accuracy
-
-        except Exception as e:
-            raise RuntimeError(f"RF importance/accuracy extraction failed: {str(e)}")
-
-    def _calculate_step(self, n_current: int) -> int:
-        """
-        Calculate number of features to drop in the current iteration.
-        """
-        surplus = n_current - self.n_features_to_select
-        if surplus <= 0:
-            return 0
-
-        if self.adaptive:
-            # Coarse phase when far, fine-grained when near target
-            if surplus <= 2:
-                step_size = 1
-            else:
-                step_size = max(1, surplus // 2)
-        elif isinstance(self.step, float) and self.step < 1.0:
-            step_size = max(1, int(self.step * n_current))
-        else:
-            step_size = int(self.step)
-
-        return max(1, min(step_size, surplus))
-
-    # Implement Recursive Feature Elimination
-    def fit(self):
-        current_features = self.features.copy()
-
-        self._log(f"Starting RFE with {len(current_features)} features")
-        self._log(f"Target (min features): {self.n_features_to_select}")
-        self._log(f"Step configuration: step={self.step}, adaptive={self.adaptive}, auto_select={self.auto_select}")
-        self._log("-" * 50)
-
-        step_idx = 0
-        while len(current_features) > self.n_features_to_select:
-            step_idx += 1
-            classifier = self._train_classifier(current_features)
-
-            # Single getInfo() call retrieves importance + accuracy together
-            importance, acc = self._get_importance_and_accuracy(classifier, current_features)
-
-            # Store history for visualization & evaluation
-            self.feature_importance_history_.append(importance.copy())
-            self.feature_set_history_.append(current_features.copy())
-            self.n_features_history_.append(len(current_features))
-
-            if self.track_accuracy and acc is not None:
-                self.accuracy_history_.append(acc)
-                self._log(f"Features: {len(current_features)} | Acc: {acc:.4f}")
-            else:
-                self._log(f"Features: {len(current_features)}")
-
-            # Sort features by ascending importance (lowest importance eliminated first)
-            ranked = sorted(importance.items(), key=lambda x: x[1])
-
-            n_remove = self._calculate_step(len(current_features))
-            to_remove = [f for f, _ in ranked[:n_remove]]
-
-            self._log(f"Removing ({len(to_remove)}): {to_remove}")
-
-            for f in to_remove:
-                current_features.remove(f)
-                self.elimination_order_.append(f)
-                self.elimination_step_[f] = step_idx
-
-        # Final evaluation: train and evaluate on the final remaining features
-        self._log(f"Evaluating final target feature set ({len(current_features)} features)...")
-        final_classifier = self._train_classifier(current_features)
-        final_importance, final_acc = self._get_importance_and_accuracy(final_classifier, current_features)
-
-        self.feature_importance_history_.append(final_importance.copy())
-        self.feature_set_history_.append(current_features.copy())
-        self.n_features_history_.append(len(current_features))
-
-        if self.track_accuracy and final_acc is not None:
-            self.accuracy_history_.append(final_acc)
-            self._log(f"Features: {len(current_features)} | Acc: {final_acc:.4f}")
-        else:
-            self._log(f"Features: {len(current_features)}")
-
-        # Auto-selection of best feature subset based on validation accuracy
-        if self.track_accuracy and self.auto_select and self.accuracy_history_:
-            max_acc = max(self.accuracy_history_)
-            # If multiple subsets achieve peak accuracy, pick the most parsimonious (fewer features)
-            best_idx = None
-            for idx, acc_val in enumerate(self.accuracy_history_):
-                if acc_val == max_acc:
-                    best_idx = idx
-
-            self.best_accuracy_ = max_acc
-            self.best_features_ = self.feature_set_history_[best_idx].copy()
-            self.best_n_features_ = len(self.best_features_)
-            self.selected_features_ = self.best_features_.copy()
-            self._log(f"Auto-selected optimal feature set: {self.best_n_features_} features (Accuracy: {self.best_accuracy_:.4f})")
-        else:
-            self.selected_features_ = current_features.copy()
-            self.best_features_ = self.selected_features_.copy()
-            if self.accuracy_history_:
-                self.best_accuracy_ = self.accuracy_history_[-1]
-            self.best_n_features_ = len(self.selected_features_)
-
-        self._log("-" * 50)
-        self._log(f"Final Selected features ({len(self.selected_features_)}):")
-        for f in self.selected_features_:
-            self._log(f"  - {f}")
-
-        return self
-
-    # ------------------------------------------------------------------
-    def get_selected_features(self) -> List[str]:
-        if self.selected_features_ is None:
-            raise RuntimeError("Call fit() first")
-        return self.selected_features_.copy()
-
-    def get_ranking(self) -> Dict[str, int]:
-        """
-        Rank 1 = selected features.
-        Higher rank = eliminated earlier (less important).
-        Features eliminated in the same round share the same rank.
-        """
-        if self.selected_features_ is None:
-            raise RuntimeError("Call fit() first")
-
-        ranking = {}
-        for f in self.features:
-            if f in self.selected_features_:
-                ranking[f] = 1
-
-        # Group eliminated features by step to give tied ranks
-        eliminated = [f for f in self.features if f not in self.selected_features_]
-        if eliminated:
-            steps_ordered = sorted(
-                list(set(self.elimination_step_.get(f, 0) for f in eliminated)),
-                reverse=True
-            )
-            step_to_rank = {s: rank for rank, s in enumerate(steps_ordered, start=2)}
-
-            for f in eliminated:
-                s = self.elimination_step_.get(f, 0)
-                ranking[f] = step_to_rank.get(s, len(steps_ordered) + 2)
-
-        return ranking
-
-    def get_support(self) -> Dict[str, bool]:
-        if self.selected_features_ is None:
-            raise RuntimeError("Call fit() first")
-
-        return {f: (f in self.selected_features_) for f in self.features}
-
-    # ------------------------------------------------------------------
-    # Visualization methods for Streamlit
-    # ------------------------------------------------------------------
-    def plot_accuracy_curve(self, figsize: Tuple[int, int] = (10, 6)):
-        """
-        Plot accuracy vs number of features curve.
-        Returns matplotlib figure for Streamlit integration.
-        """
-        if not self.accuracy_history_:
-            raise RuntimeError("No accuracy data. Set track_accuracy=True and call fit() first")
-
-        fig, ax = plt.subplots(figsize=figsize)
-
-        # Sort histories by number of features ascending for natural left-to-right plot
-        sorted_pairs = sorted(zip(self.n_features_history_, self.accuracy_history_), key=lambda x: x[0])
-        n_feats_sorted, acc_sorted = zip(*sorted_pairs)
-
-        ax.plot(
-            n_feats_sorted,
-            acc_sorted,
-            marker='o',
-            linewidth=2,
-            markersize=6,
-            color='#1f77b4',
-            label='Accuracy'
-        )
-
-        # Highlight auto-selected or target number of features
-        if self.best_n_features_ is not None and self.auto_select:
-            ax.axvline(
-                x=self.best_n_features_,
-                color='green',
-                linestyle='-',
-                linewidth=2,
-                label=f'Optimal: {self.best_n_features_} features ({self.best_accuracy_:.4f})'
-            )
-            ax.scatter(
-                [self.best_n_features_],
-                [self.best_accuracy_],
-                color='green',
-                s=100,
-                zorder=5
-            )
-
-        if self.n_features_to_select != self.best_n_features_:
-            ax.axvline(
-                x=self.n_features_to_select,
-                color='red',
-                linestyle='--',
-                linewidth=1.5,
-                label=f'Target Min: {self.n_features_to_select} features'
-            )
-
-        ax.set_xlabel('Number of Features', fontsize=12)
-        ax.set_ylabel('Accuracy', fontsize=12)
-        ax.set_title('RFE: Accuracy vs Number of Features', fontsize=14, fontweight='bold')
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-
-        plt.tight_layout()
-        return fig
-
-    def plot_feature_rankings(self, figsize: Tuple[int, int] = (10, 8)):
-        """
-        Plot feature rankings as horizontal bar chart.
-        Returns matplotlib figure for Streamlit integration.
-        """
-        if self.selected_features_ is None:
-            raise RuntimeError("Call fit() first")
-
-        ranking = self.get_ranking()
-        ranking_sorted = sorted(ranking.items(), key=lambda x: (x[1], x[0]))
-        features, ranks = zip(*ranking_sorted)
-
-        fig, ax = plt.subplots(figsize=figsize)
-
-        colors = ['#2ca02c' if r == 1 else '#d62728' for r in ranks]
-        ax.barh(range(len(features)), ranks, color=colors, alpha=0.7)
-
-        ax.set_yticks(range(len(features)))
-        ax.set_yticklabels(features, fontsize=10)
-        ax.set_xlabel('Rank (1 = Selected)', fontsize=12)
-        ax.set_title('Feature Rankings', fontsize=14, fontweight='bold')
-        ax.grid(True, alpha=0.3, axis='x')
-        ax.invert_yaxis()  # Best features on top
-
-        from matplotlib.patches import Patch
-        legend_elements = [
-            Patch(facecolor='#2ca02c', alpha=0.7, label='Selected'),
-            Patch(facecolor='#d62728', alpha=0.7, label='Eliminated')
-        ]
-        ax.legend(handles=legend_elements, loc='lower right')
-
-        plt.tight_layout()
-        return fig
-
-    def plot_rfe_summary(self, figsize: Tuple[int, int] = (15, 6)):
-        """
-        Combined plot showing both accuracy curve and feature rankings.
-        Returns matplotlib figure for Streamlit integration.
-        """
-        if self.selected_features_ is None:
-            raise RuntimeError("Call fit() first")
-
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize)
-
-        # Plot 1: Accuracy curve
-        if self.accuracy_history_:
-            sorted_pairs = sorted(zip(self.n_features_history_, self.accuracy_history_), key=lambda x: x[0])
-            n_feats_sorted, acc_sorted = zip(*sorted_pairs)
-
-            ax1.plot(
-                n_feats_sorted,
-                acc_sorted,
-                marker='o',
-                linewidth=2,
-                markersize=6,
-                color='#1f77b4',
-                label='Accuracy'
-            )
-            if self.best_n_features_ is not None and self.auto_select:
-                ax1.axvline(
-                    x=self.best_n_features_,
-                    color='green',
-                    linestyle='-',
-                    linewidth=2,
-                    label=f'Optimal ({self.best_n_features_} feats)'
-                )
-            ax1.set_xlabel('Number of Features', fontsize=12)
-            ax1.set_ylabel('Accuracy', fontsize=12)
-            ax1.set_title('Accuracy vs Number of Features', fontsize=14)
-            ax1.grid(True, alpha=0.3)
-            ax1.legend()
-        else:
-            ax1.text(0.5, 0.5, 'No accuracy data\n(set track_accuracy=True)',
-                     ha='center', va='center', transform=ax1.transAxes, fontsize=12)
-            ax1.set_title('Accuracy Tracking Disabled', fontsize=14)
-
-        # Plot 2: Feature rankings
-        ranking = self.get_ranking()
-        ranking_sorted = sorted(ranking.items(), key=lambda x: (x[1], x[0]))
-        features, ranks = zip(*ranking_sorted)
-
-        colors = ['#2ca02c' if r == 1 else '#d62728' for r in ranks]
-        ax2.barh(range(len(features)), ranks, color=colors, alpha=0.7)
-        ax2.set_yticks(range(len(features)))
-        ax2.set_yticklabels(features, fontsize=9)
-        ax2.set_xlabel('Rank', fontsize=12)
-        ax2.set_title('Feature Rankings', fontsize=14)
-        ax2.grid(True, alpha=0.3, axis='x')
-        ax2.invert_yaxis()
-
-        plt.tight_layout()
-        return fig
-
-    def get_results_dataframe(self) -> pd.DataFrame:
-        """
-        Get comprehensive results as pandas DataFrame for Streamlit display.
-        """
-        if self.selected_features_ is None:
-            raise RuntimeError("Call fit() first")
-
-        ranking = self.get_ranking()
-        support = self.get_support()
-
-        results_df = pd.DataFrame({
-            'Feature': list(ranking.keys()),
-            'Rank': [ranking[f] for f in ranking.keys()],
-            'Selected': [support[f] for f in ranking.keys()],
-            'Status': ['✅ Selected' if support[f] else '❌ Eliminated' for f in ranking.keys()]
-        })
-
-        # Add importance from the final evaluated model
-        if self.feature_importance_history_:
-            final_importance = self.feature_importance_history_[-1]
-            results_df['Final_Importance'] = results_df['Feature'].map(
-                lambda x: final_importance.get(x, 0.0)
-            )
-
-        results_df = results_df.sort_values(['Rank', 'Feature']).reset_index(drop=True)
-        return results_df
-
-    def get_accuracy_dataframe(self) -> pd.DataFrame:
-        """
-        Get accuracy history as pandas DataFrame for Streamlit display.
-        """
-        if not self.accuracy_history_:
-            raise RuntimeError("No accuracy data. Set track_accuracy=True and call fit() first")
-
-        return pd.DataFrame({
-            'Iteration': range(1, len(self.accuracy_history_) + 1),
-            'Number_of_Features': self.n_features_history_,
-            'Accuracy': self.accuracy_history_
-        })
-
 
 #=================================== Local RFECV Feature Selection ===================================
 class ProgressRF(BaseEstimator, ClassifierMixin):
@@ -3471,7 +3003,7 @@ class RFE_CV:
                         }
                         if page_token:
                             params["pageToken"] = page_token
-                        resp = ee.data.computeFeatures(params) or {}
+                        resp = ee.data.computeFeatures(params) or {} # type: ignore
                         raw_features.extend(resp.get("features", []))
                         pbar.update(1)
                         page_token = resp.get("nextPageToken")
@@ -3612,7 +3144,7 @@ class RFE_CV:
         self.support_ = {f: keep for f, keep in zip(self.features, support_mask)}
         self.ranking_ = {f: r for f, r in zip(self.features, ranks)}
 
-        selected_importances = selector.estimator_.feature_importances_
+        selected_importances = getattr(selector.estimator_, "feature_importances_")
         imp_map = dict(zip(self.selected_features_, selected_importances))
         self.feature_importances_ = {f: float(imp_map.get(f, 0.0)) for f in self.features}
 
