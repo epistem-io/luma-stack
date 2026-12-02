@@ -8,15 +8,23 @@ Land Use Mapping for All (Luma) is an online mapping platform that integrates op
 
 # Overview
 
-Luma Geospatial Engine (Luma-ge) is a Python package that serves as the geospatial engine for the Luma platform. The system follows a structured 7-module pipeline:
+Luma Geospatial Engine (Luma-GE) is a Python package that serves as the geospatial engine for the Luma web application platform. The system follows a structured 7-module pipeline:
 
-1.  **Module 1**: Minimum Cloud Image Acquisition
-2.  **Module 2**: Classification Scheme Definition
-3.  **Module 3**: Sample Data Generation
-4.  **Module 4**: Sample Data Quality Analysis
-5.  **Module 5**: Feature Selection and Extraction
-6.  **Module 6**: Land Cover Classification
-7.  **Module 7**: Thematic Accuracy Assessment
+1.  **Module 1 (`data_acquisition.py`)**: Satellite Imagery Acquisition and Pre-processing
+2.  **Module 2 (`classification_scheme.py`)**: Classification Scheme Definition
+3.  **Module 3 (`sample_data.py`)**: Sample Data Generation and Management
+4.  **Module 4 (`sample_data_quality.py`)**: Sample Data Quality Analysis
+5.  **Module 5 (`predictors.py`)**: Feature Engineering (predictor)
+6.  **Module 6 (`classification.py`)**: Model Training and Classification
+7.  **Module 7 (`accuracy.py`)**: Map Accuracy Assessment
+
+ In addition to the core modules, several additional modules are supported for various analysis. These modules are as follows:
+
+ 1. **Imagery Correction (`imagery_correction.py`)**: Radiometric Normalization and Terrain correction
+ 2. **Synthetic Aperture Radar (`sar.py`)**: Synthetic Aperture Radar (SAR) pre-processing and acquistion 
+ 3. **Multitemporal Analysis (`multitemporal.py`)**: Light-weight wrapper modules for multitemporal LULC mapping
+ 4. **Post Classification Analysis (`post_classification.py`)**: LULC post classification processing (consistency and change analysis)
+ 5. **Spectral-Temporal Segmentation (`temporal_segmentation.py`)**: Temporal segmentation supports for time-series analysis.
 
 ### File Structure
 
@@ -202,3 +210,17 @@ We welcome contributions to Luma! Here are ways you can help:
 # Acknowledgement
 
 This work is part of the **Evolving Participatory Information System for Nature-based Climate Solutions ([Epistem](https://epistem.io/))** initiative, which aims to develop an open-source landscape monitoring technology that can address multiple thematic requirements of diverse actors and stakeholders of nature-based climate solutions.
+
+# Reference
+Luma adapts methodologies, algorithms, and tools from the various open source projects, namely:
+ - [AcATaMa](https://github.com/SMByC/AcATaMa) (Accuracy Assessment of Thematic Maps)
+ Llano, X. C., Vergara, L. K., Arias, J. A., & Galindo, G. (2026). AcATaMa: A QGIS plugin for accuracy assessment and area estimation. Applied Computing and Geosciences, 31, Article 100389. https://doi.org/10.1016/j.acags.2026.100389
+- [Sentinel-1 ARD](https://github.com/adugnag/gee_s1_ard)
+Mullissa, A.; Vollrath, A.; Odongo-Braun, C.; Slagter, B.; Balling, J.; Gou, Y.; Gorelick, N.; Reiche, J. Sentinel-1 SAR Backscatter Analysis Ready Data Preparation in Google Earth Engine. Remote Sens. 2021, 13, 1954. https://doi.org/10.3390/rs13101954
+- [ASI](https://github.com/awesome-spectral-indices/spyndex) (Awesome Spectral Index)
+Montero, D., Aybar, C., Mahecha, M.D. et al. A standardized catalogue of spectral indices to advance the use of remote sensing in Earth system research. Sci Data 10, 197 (2023). https://doi.org/10.1038/s41597-023-02096-0
+- [Geemap](https://github.com/gee-community/geemap) A Python package for interactive geospatial analysis and visualization with Google Earth Engine
+- [Leafmap](https://github.com/opengeos/leafmap) A Python package for interactive mapping and geospatial analysis with minimal coding in a Jupyter environment. 
+- [LT-GEE](https://emapr.github.io/LT-GEE/introduction.html) Implementation of LandTrendr temporal segmentation in Google Earth Engine
+Kennedy, R. E., Yang, Z., Gorelick, N., Braaten, J., Cavalcante, L., Cohen, W. B., & Healey, S. (2018). Implementation of the LandTrendr Algorithm on Google Earth Engine. Remote Sensing, 10(5), 691. https://doi.org/10.3390/rs10050691
+
