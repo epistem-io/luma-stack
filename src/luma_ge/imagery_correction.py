@@ -6,8 +6,10 @@ and cloud masking, before compositing. Includes:
 
 - Topographic correction (SCSc method)
 - BRDF normalisation for cross-sensor harmonisation
+- Pseudo-Invariant Feature (PIF) radiometric normalisation
 
 Source for SCSc & BRDF: Poortinga et al. (2018) https://doi.org/10.3390/rs11070831
+Source for PIF normalization:  https://developers.google.com/earth-engine/tutorials/community/pseudo-invariant-feature-matching
 """
 
 import math
@@ -46,14 +48,11 @@ class Topographic_Correction:
     Example
     -------
     >>> tc = Topographic_Correction()
-    >>>
     >>> # Correct a single image (Landsat, 30 m) — uses NASADEM by default
     >>> corrected_img = tc.correct_image(image, scale=30)
-    >>>
     >>> # Override with a custom DEM
     >>> custom_dem = ee.Image('JAXA/ALOS/AW3D30/V3_2').select('DSM')
     >>> corrected_img = tc.correct_image(image, dem=custom_dem, scale=30)
-    >>>
     >>> # Correct an entire collection (Sentinel-2, 10 m)
     >>> corrected_col = tc.correct_collection(collection, scale=10)
     """
@@ -81,7 +80,7 @@ class Topographic_Correction:
         ensure_ee_initialized()
         self.logger = logging.getLogger(self.__class__.__name__)
         self.logger.setLevel(log_level)
-        self.logger.info("Topographic_Correction initialised.")
+        self.logger.info("Topographic_Correction initialized.")
 
     # ------------------------------------------------------------------
     # Step 1: Define Illumination condition
@@ -435,7 +434,7 @@ class BRDF_Correction:
         ensure_ee_initialized()
         self.logger = logging.getLogger(self.__class__.__name__)
         self.logger.setLevel(log_level)
-        self.logger.info("BRDF_Correction initialised.")
+        self.logger.info("BRDF_Correction initialized.")
 
     # ------------------------------------------------------------------
     # Internal server-side geometry helpers
@@ -1004,14 +1003,12 @@ class BRDF_Correction:
                 verbose=False,
             )
         )
-
+#Pseudo-Invariant Feature (PIF) relative radiometric normalization
 class PIF_Normalization:
     """
     Pseudo-Invariant Feature (PIF) relative radiometric normalization
     between a historical/source composite and a baseline/reference composite.
-
-    Follows the Google Earth Engine community tutorial (*Pseudo-Invariant Feature
-    Matching*) with production guards for Landsat Collection 2 SR and Sentinel-2:
+    Supports methods to automatically determine Pseudo Invariant Features (PIFs) and compute a per-band linear transform.
 
     1. **Spectral Distance (``ee.Image.spectralDistance``):** Computes per-pixel
        spectral dissimilarity (``'sid'`` Spectral Information Divergence, ``'sam'``
@@ -1032,16 +1029,14 @@ class PIF_Normalization:
     https://developers.google.com/earth-engine/tutorials/community/pseudo-invariant-feature-matching
     """
 
-    DEFAULT_OPTICAL_BANDS: List[str] = [
-        'BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2'
-    ]
+    DEFAULT_OPTICAL_BANDS: List[str] = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
     SUPPORTED_METRICS = ('sid', 'sam', 'sed')
 
     def __init__(self, log_level: int = logging.INFO) -> None:
         ensure_ee_initialized()
         self.logger = logging.getLogger(self.__class__.__name__)
         self.logger.setLevel(log_level)
-        self.logger.info("PIF_Normalization initialised.")
+        self.logger.info("PIF_Normalization initialized.")
 
     @classmethod
     def _validate_params(
@@ -1066,10 +1061,9 @@ class PIF_Normalization:
                 f"scale_bounds must satisfy 0 < min_scale < max_scale, got {scale_bounds}."
             )
         return metric_key
-
-    def compute_pif_mask(
-        self,
-        source_image: ee.Image,
+    #compute the spectral distance image and binary PIF mask isolating the most spectrally invariant pixels
+    #PIF usually manually define, but this function automatically detects possible PIF candidates
+    def compute_pif_mask(self, source_image: ee.Image,
         reference_image: ee.Image,
         region: Any,
         bands: Optional[Sequence[str]] = None,
@@ -1132,11 +1126,9 @@ class PIF_Normalization:
         )
         pif_mask = distance_img.lte(threshold).selfMask().rename('pif_mask')
         return pif_mask, distance_img
-
-    def normalize_image(
-        self,
-        source_image: ee.Image,
-        reference_image: ee.Image,
+    
+    #function to normalize the source image to the reference image using the PIF mask and linear regression
+    def normalize_image(self, source_image: ee.Image, reference_image: ee.Image,
         region: Any,
         bands: Optional[Sequence[str]] = None,
         metric: str = 'sid',
@@ -1155,7 +1147,7 @@ class PIF_Normalization:
         Parameters
         ----------
         source_image : ee.Image
-            Historical / target composite to normalize.
+            Hsistorical / target composite to normalize.
         reference_image : ee.Image
             Baseline / reference composite.
         region : ee.Geometry or ee.FeatureCollection
