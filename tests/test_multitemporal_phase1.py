@@ -12,7 +12,8 @@ def _make_chainable_ee_image(name="img"):
     img = MagicMock(name=name)
     for method in (
         "select", "rename", "addBands", "multiply", "divide", "add", "subtract",
-        "cos", "sin", "acos", "asin", "atan", "clamp", "gt", "gte", "lt", "lte",
+        "cos", "sin", "tan", "acos", "asin", "atan", "atan2", "pow", "sqrt",
+        "abs", "mod", "max", "min", "clamp", "gt", "gte", "lt", "lte",
         "eq", "neq", "And", "Or", "mask", "unmask", "updateMask", "clip",
         "copyProperties", "set", "toFloat", "toInt", "round", "byte",
         "interpolate", "bitwiseAnd", "rightShift",
@@ -46,10 +47,17 @@ class TestBRDFCorrection:
 
     @patch("luma_ge.imagery_correction.ee")
     @patch("luma_ge.imagery_correction.ensure_ee_initialized")
-    def test_correct_image_uses_dynamic_date_and_preserves_properties(self, mock_init, mock_ee):
+    def test_correct_image_uses_dynamic_date_rtlsr_and_avoids_fc_distance(self, mock_init, mock_ee):
+        def _chain_num(val=0):
+            m = MagicMock(name=f"num_{val}")
+            for fn in ("add", "subtract", "multiply", "divide", "cos", "sin", "tan", "acos", "atan2", "sqrt", "max", "min"):
+                getattr(m, fn).return_value = m
+            return m
+
         mock_ee.Image.side_effect = lambda x=None: x if isinstance(x, MagicMock) else _make_chainable_ee_image()
         mock_ee.Image.pixelLonLat.return_value = _make_chainable_ee_image("lonlat")
-        mock_ee.Image.cat.return_value = _make_chainable_ee_image("cat")
+        mock_ee.Image.constant.side_effect = lambda x=None: _make_chainable_ee_image("const")
+        mock_ee.Number.side_effect = lambda x=None: _chain_num(x)
 
         brdf = BRDF_Correction()
         img = _make_chainable_ee_image("scene")
@@ -59,7 +67,16 @@ class TestBRDFCorrection:
         img.date.assert_called_once()
         img.addBands.assert_called()
         img.copyProperties.assert_called()
+        # EECU optimization: must NOT call expensive FeatureCollection.distance()
+        mock_ee.FeatureCollection.assert_not_called()
+        # Must use latitude (index 1) from bounds centroid, not longitude (index 0)
+        centroid_coords = img.geometry.return_value.bounds.return_value.centroid.return_value.coordinates.return_value
+        centroid_coords.get.assert_called_with(1)
         assert result is not None
+
+        # Also test view-only mode (normalize_sun_zenith=False)
+        res_view_only = brdf.correct_image(img, band_list=["BLUE", "NIR"], normalize_sun_zenith=False, verbose=False)
+        assert res_view_only is not None
 
     @patch("luma_ge.imagery_correction.ensure_ee_initialized")
     def test_correct_collection_maps_lazily(self, mock_init):
@@ -91,61 +108,99 @@ class TestTopographicCorrection:
         assert out == "topo_corrected_collection"
 
 
-class TestHLSAndRoy2016Harmonization:
+class TestRoy2016Harmonization:
     @patch("luma_ge.data_acquisition.ensure_ee_initialized")
-    def test_hls_datasets_registry(self, mock_init):
+    def test_hls_removed_from_reflectance_data(self, mock_init):
         rd = Reflectance_Data()
-        assert "HLS" in rd.HLS_DATASETS
-        assert "HLS_L30" in rd.HLS_DATASETS
-        assert "HLS_S30" in rd.HLS_DATASETS
-        assert rd.HLS_DATASETS["HLS"]["start_date"] == "2013-04-01"
-        assert rd.HLS_DATASETS["HLS_S30"]["start_date"] == "2015-11-28"
-
-    @patch("luma_ge.data_acquisition.ensure_ee_initialized")
-    def test_hls_date_validation_rejects_pre_2013(self, mock_init):
-        rd = Reflectance_Data()
-        aoi = MagicMock()
-        with pytest.raises(ValueError, match="2013-04-01"):
-            rd.get_hls_optical_data(aoi, 2010, 2010, dataset="HLS")
-
-        with pytest.raises(ValueError, match="2015-11-28"):
-            rd.get_hls_optical_data(aoi, 2014, 2014, dataset="HLS_S30")
+        assert not hasattr(rd, "HLS_DATASETS")
+        assert not hasattr(rd, "get_hls_optical_data")
 
     @patch("luma_ge.data_acquisition.ee")
     @patch("luma_ge.data_acquisition.ensure_ee_initialized")
-    def test_rename_hls_bands_l30_and_s30(self, mock_init, mock_ee):
-        mock_ee.Image.side_effect = lambda x: x
-        rd = Reflectance_Data()
-        img = _make_chainable_ee_image("hls")
-
-        rd.rename_hls_bands(img, hls_type="HLS_L30")
-        img.select.assert_called_with(
-            ["B2", "B3", "B4", "B5", "B6", "B7"],
-            ["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"],
-        )
-
-        rd.rename_hls_bands(img, hls_type="HLS_S30")
-        img.select.assert_called_with(
-            ["B2", "B3", "B4", "B8A", "B11", "B12"],
-            ["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"],
-        )
-
-    @patch("luma_ge.data_acquisition.ee")
-    @patch("luma_ge.data_acquisition.ensure_ee_initialized")
-    def test_roy2016_harmonization_applies_only_to_l4_l5_l7(self, mock_init, mock_ee):
+    def test_roy2016_rma_harmonization_applies_only_to_l4_l5_l7_and_preserves_alias(self, mock_init, mock_ee):
         mock_ee.Image.side_effect = lambda x=None: x if isinstance(x, MagicMock) else _make_chainable_ee_image()
         mock_ee.Image.constant.return_value = _make_chainable_ee_image("const")
 
         rd = Reflectance_Data()
+        # Exact Roy et al. (2016, RSE 185, Table 2) RMA coefficients
+        assert rd.LANDSAT_HARMONIZATION_COEFFICIENTS["slopes"]["BLUE"] == pytest.approx(0.9785)
+        assert rd.LANDSAT_HARMONIZATION_COEFFICIENTS["intercepts"]["BLUE"] == pytest.approx(-0.0095)
+        assert rd.LANDSAT_HARMONIZATION_COEFFICIENTS["slopes"]["NIR"] == pytest.approx(1.0073)
+        assert rd.LANDSAT_HARMONIZATION_COEFFICIENTS["intercepts"]["NIR"] == pytest.approx(-0.0021)
+        # Backwards-compatible alias points to same dict
+        assert rd.BRDF_COEFFICIENTS is rd.LANDSAT_HARMONIZATION_COEFFICIENTS
+
         img_l5 = _make_chainable_ee_image("l5")
-        out_l5 = rd.apply_brdf_harmonization(img_l5, "L5")
+        out_l5 = rd.apply_landsat_harmonization(img_l5, "L5")
         img_l5.select.assert_called_with(["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"])
         assert out_l5 is not None
 
+        # Deprecated alias delegates identically
+        img_l7 = _make_chainable_ee_image("l7")
+        out_l7 = rd.apply_brdf_harmonization(img_l7, "L7")
+        img_l7.select.assert_called_with(["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"])
+        assert out_l7 is not None
+
         img_l8 = _make_chainable_ee_image("l8")
-        out_l8 = rd.apply_brdf_harmonization(img_l8, "L8")
+        out_l8 = rd.apply_landsat_harmonization(img_l8, "L8")
         img_l8.select.assert_not_called()
         assert out_l8 is img_l8
+
+    @patch("luma_ge.imagery_correction.Topographic_Correction")
+    @patch("luma_ge.imagery_correction.BRDF_Correction")
+    @patch("luma_ge.data_acquisition.ensure_ee_initialized")
+    def test_multitemporal_physical_order_brdf_topo_then_landsat_harmonization(
+        self, mock_init, mock_brdf_cls, mock_topo_cls
+    ):
+        call_order = []
+        col_init = MagicMock(name="col_init")
+        col_after_brdf = MagicMock(name="col_after_brdf")
+        col_after_topo = MagicMock(name="col_after_topo")
+        col_after_harm = MagicMock(name="col_after_harm")
+        col_s2 = MagicMock(name="col_s2")
+
+        def _brdf_fn(col, **kw):
+            call_order.append(("brdf", col))
+            return col_after_brdf if col is col_init else col
+
+        def _topo_fn(col, **kw):
+            call_order.append(("topo", col))
+            return col_after_topo if col is col_after_brdf else col
+
+        def _harm_map(fn):
+            call_order.append(("landsat_harmonization", col_after_topo))
+            return col_after_harm
+
+        mock_brdf_cls.return_value.correct_collection.side_effect = _brdf_fn
+        mock_topo_cls.return_value.correct_collection.side_effect = _topo_fn
+        col_after_topo.map.side_effect = _harm_map
+        col_after_harm.set.return_value = col_after_harm
+        col_s2.set.return_value = col_s2
+
+        rd = Reflectance_Data()
+        rd.get_optical_data = MagicMock(return_value=(col_init, {"total_images": 3}))
+        rd.get_s2_optical_data = MagicMock(return_value=(col_s2, {"total_images": 3}))
+
+        rd.get_multitemporal_optical_data(
+            aoi=MagicMock(),
+            periods={
+                "historical": {"start_date": 2005, "end_date": 2005, "sensor": "L5_SR"},
+                "baseline": {"start_date": 2024, "end_date": 2024, "sensor": "S2_SR"},
+            },
+            harmonize_landsat=True,
+            apply_brdf=True,
+            apply_topo_correction=True,
+            verbose=False,
+            compute_detailed_stats=False,
+        )
+        # L5_SR runs BRDF -> SCSc Topo -> Roy RMA harmonization; S2_SR runs BRDF -> SCSc Topo
+        assert call_order == [
+            ("brdf", col_init),
+            ("topo", col_after_brdf),
+            ("landsat_harmonization", col_after_topo),
+            ("brdf", col_s2),
+            ("topo", col_s2),
+        ]
 
     @patch("luma_ge.data_acquisition.ensure_ee_initialized")
     def test_single_period_landsat8_preserves_aerosol_contract(self, mock_init):
@@ -163,13 +218,13 @@ class TestMultitemporalAcquisitionAndComposites:
     def test_get_multitemporal_optical_data_sorts_chronologically_and_routes(self, mock_init):
         rd = Reflectance_Data()
         col_opt = MagicMock(name="col_opt")
-        col_hls = MagicMock(name="col_hls")
+        col_s2 = MagicMock(name="col_s2")
         rd.get_optical_data = MagicMock(return_value=(col_opt, {"total_images": 5}))
-        rd.get_hls_optical_data = MagicMock(return_value=(col_hls, {"total_images": 8}))
+        rd.get_s2_optical_data = MagicMock(return_value=(col_s2, {"total_images": 8}))
 
         aoi = MagicMock()
         periods = {
-            "baseline": {"start_date": 2024, "end_date": 2024, "sensor": "HLS", "cloud_cover": 20},
+            "baseline": {"start_date": 2024, "end_date": 2024, "sensor": "S2_SR", "cloud_cover": 20},
             "historical": {"start_date": 1995, "end_date": 1995, "sensor": "L5_SR", "cloud_cover": 30},
         }
         res = rd.get_multitemporal_optical_data(
@@ -183,7 +238,7 @@ class TestMultitemporalAcquisitionAndComposites:
         assert res["period_order"] == ["historical", "baseline"]
         assert set(res["periods"].keys()) == {"historical", "baseline"}
         rd.get_optical_data.assert_called_once()
-        rd.get_hls_optical_data.assert_called_once()
+        rd.get_s2_optical_data.assert_called_once()
         # L5 collection should have Roy 2016 mapped with unary callback (co_argcount == 1)
         col_opt.map.assert_called_once()
         mapped_fn = col_opt.map.call_args.args[0]
@@ -292,3 +347,99 @@ class TestMultitemporalAcquisitionAndComposites:
         # Two interpolate() calls per band (src CDF + inverse ref CDF) -> 4 calls for 2 bands
         assert src.interpolate.call_count == 4
         assert out is not None
+
+class TestPIFNormalization:
+    @patch("luma_ge.imagery_correction.ensure_ee_initialized")
+    def test_validate_params_rejects_invalid_metric_and_percentile(self, mock_init):
+        from luma_ge.imagery_correction import PIF_Normalization
+
+        pif = PIF_Normalization()
+        with pytest.raises(ValueError, match="Unsupported PIF spectralDistance metric"):
+            pif._validate_params("invalid_metric", 10.0, (0.5, 2.0))
+        with pytest.raises(ValueError, match="pif_percentile"):
+            pif._validate_params("sid", 0.0, (0.5, 2.0))
+        with pytest.raises(ValueError, match="scale_bounds"):
+            pif._validate_params("sid", 10.0, (2.0, 1.0))
+
+    @patch("luma_ge.imagery_correction.ee")
+    @patch("luma_ge.imagery_correction.ensure_ee_initialized")
+    def test_normalize_image_sid_clamps_positive_and_runs_linear_fit(self, mock_init, mock_ee):
+        from luma_ge.imagery_correction import PIF_Normalization
+
+        def _chain(name):
+            m = MagicMock(name=name)
+            for fn in (
+                "select", "toFloat", "mask", "reduce", "And", "updateMask",
+                "max", "spectralDistance", "rename", "lte", "selfMask",
+                "multiply", "add", "addBands", "copyProperties",
+                "gte", "Not",
+            ):
+                getattr(m, fn).return_value = m
+            m.propertyNames.return_value = ["system:index"]
+            return m
+
+        src = _chain("src")
+        ref = _chain("ref")
+        mock_ee.Image.side_effect = lambda x: x
+        mock_ee.Image.cat.return_value = _chain("cat")
+        mock_ee.Number.side_effect = lambda x: _chain("num")
+        mock_ee.List.return_value.reduce.return_value = _chain("first_non_null")
+        mock_ee.FeatureCollection = type("FakeFC", (), {})
+
+        pif = PIF_Normalization()
+        res = pif.normalize_image(
+            source_image=src,
+            reference_image=ref,
+            region=MagicMock(name="geom"),
+            bands=["BLUE", "RED", "NIR"],
+            metric="sid",
+            pif_percentile=10.0,
+            return_diagnostics=True,
+            verbose=False,
+        )
+        assert set(res.keys()) == {"image", "pif_mask", "distance_image", "coefficients"}
+        src.max.assert_called_with(1e-4)
+        src.spectralDistance.assert_called_once()
+        assert mock_ee.Reducer.linearFit.call_count == 3
+
+    @patch("luma_ge.imagery_correction.PIF_Normalization")
+    @patch("luma_ge.data_acquisition.ensure_ee_initialized")
+    def test_get_multitemporal_composites_routes_pif_without_breaking_cdf(self, mock_init, mock_pif_cls):
+        from luma_ge.data_acquisition import final_Image
+
+        fi = final_Image()
+        img_hist = MagicMock(name="hist_img")
+        img_base = MagicMock(name="base_img")
+        for im in (img_hist, img_base):
+            im.toFloat.return_value = im
+            im.select.return_value = im
+
+        fi.get_temporal_composite = MagicMock(side_effect=[
+            {"image": img_hist, "metadata": {}, "coverage": None},
+            {"image": img_base, "metadata": {}, "coverage": None},
+        ])
+        fi.histogram_match = MagicMock()
+        mock_pif = MagicMock()
+        mock_pif.normalize_image.return_value = "pif_normalized_hist"
+        mock_pif_cls.return_value = mock_pif
+
+        res = fi.get_multitemporal_composites(
+            collections_by_period={
+                "periods": {
+                    "historical": {"collection": MagicMock(), "sensor": "L5_SR"},
+                    "baseline": {"collection": MagicMock(), "sensor": "L8_SR"},
+                },
+                "period_order": ["historical", "baseline"],
+            },
+            aoi=MagicMock(),
+            reference_period="baseline",
+            radiometric_matching="pif",
+            pif_metric="sid",
+            pif_percentile=15.0,
+            verbose=False,
+        )
+        fi.histogram_match.assert_not_called()
+        mock_pif.normalize_image.assert_called_once()
+        assert res["composites"]["historical"] == "pif_normalized_hist"
+        assert res["radiometric_matching"] == "pif"
+        assert res["histogram_matched"] is False

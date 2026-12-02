@@ -33,13 +33,13 @@ def _mock_ee_image(bands=None):
 class TestPeriodConfigAndValidation:
     def test_chronological_normalization_sorts_unsorted_periods(self):
         periods = [
-            PeriodConfig(label="baseline", start_date=2025, end_date=2025, sensor="HLS"),
+            PeriodConfig(label="baseline", start_date=2025, end_date=2025, sensor="L9_SR"),
             PeriodConfig(label="mid", start_date=2018, end_date=2018, sensor="L8_SR"),
             PeriodConfig(label="historical", start_date=2010, end_date=2010, sensor="L5_SR"),
         ]
         ordered, order = normalize_period_configs(periods)
         assert order == ["historical", "mid", "baseline"]
-        assert [c.sensor for c in ordered] == ["L5_SR", "L8_SR", "HLS"]
+        assert [c.sensor for c in ordered] == ["L5_SR", "L8_SR", "L9_SR"]
 
     def test_requires_at_least_two_periods_and_valid_reference(self):
         with pytest.raises(ValueError, match="at least 2 periods"):
@@ -50,7 +50,7 @@ class TestPeriodConfigAndValidation:
                 aoi=MagicMock(),
                 periods={
                     "t2015": {"start_date": 2015, "end_date": 2015, "sensor": "L8_SR"},
-                    "t2025": {"start_date": 2025, "end_date": 2025, "sensor": "HLS"},
+                    "t2025": {"start_date": 2025, "end_date": 2025, "sensor": "L9_SR"},
                 },
                 reference_period="missing_ref",
             )
@@ -63,6 +63,7 @@ class TestMultitemporalAnalysisIntegration:
         reference_period,
         training_sources,
         validation_by_period,
+        rfe_config=None,
     ):
         aoi = MagicMock()
         labels = [c.label for c in normalize_period_configs(periods_cfg)[0]]
@@ -165,6 +166,7 @@ class TestMultitemporalAnalysisIntegration:
                 predictor_config={"individual_predictors": {"elevation": True, "spectral_indices": ["NDVI"]}},
                 validation_by_period=validation_by_period,
                 class_field="ID_Kelas",
+                rfe_config=rfe_config,
             )
             return out, mock_fe_cls.return_value, mock_lulc_cls.return_value, mock_sep, mock_pred, mock_ta_cls.return_value
 
@@ -209,7 +211,7 @@ class TestMultitemporalAnalysisIntegration:
 
     def test_four_period_2010_to_2025_model_transfer(self):
         periods = [
-            PeriodConfig("t2025", 2025, 2025, "HLS"),
+            PeriodConfig("t2025", 2025, 2025, "L9_SR"),
             PeriodConfig("t2010", 2010, 2010, "L5_SR"),
             PeriodConfig("t2020", 2020, 2020, "S2_SR"),
             PeriodConfig("t2015", 2015, 2015, "L8_SR"),
@@ -224,3 +226,87 @@ class TestMultitemporalAnalysisIntegration:
         assert out["feature_extraction"]["extraction_type"] == "single"
         assert out["feature_extraction"]["skipped_periods"] == ["t2010", "t2015", "t2020"]
         assert list(out["classification"]["maps"].keys()) == ["t2010", "t2015", "t2020", "t2025"]
+
+    @patch("luma_ge.multitemporal.RFE_CV")
+    def test_optional_rfe_cv_feature_selection_subsets_all_periods(self, mock_rfe_cls):
+        mock_rfe = MagicMock()
+        mock_rfe.fit.return_value = mock_rfe
+        mock_rfe.get_selected_features.return_value = ["NIR", "NDVI", "elevation"]
+        mock_rfe.get_ranking.return_value = {"NIR": 1, "NDVI": 1, "elevation": 1, "BLUE": 2}
+        mock_rfe_cls.return_value = mock_rfe
+
+        mt = MultitemporalAnalysis(
+            aoi=MagicMock(),
+            periods={
+                "historical": {"start_date": 2010, "end_date": 2010, "sensor": "L5_SR"},
+                "baseline": {"start_date": 2025, "end_date": 2025, "sensor": "L9_SR"},
+            },
+            reference_period="baseline",
+        )
+        mt.predictors_result = {
+            "predictor_stacks": {
+                "historical": _mock_ee_image(["BLUE", "NIR", "NDVI", "elevation"]),
+                "baseline": _mock_ee_image(["BLUE", "NIR", "NDVI", "elevation"]),
+            },
+            "feature_bands": {
+                "historical": ["BLUE", "NIR", "NDVI", "elevation"],
+                "baseline": ["BLUE", "NIR", "NDVI", "elevation"],
+            },
+            "common_feature_bands": ["BLUE", "NIR", "NDVI", "elevation"],
+        }
+        mt.feature_extraction_result = {
+            "mode_used": "model_transfer",
+            "sampled_splits": {"baseline": ("train_fc", "test_fc")},
+        }
+        rfe_out = mt.run_feature_selection(class_property="ID_Kelas", n_features_to_select=3)
+        assert rfe_out["mode"] == "unified"
+        assert rfe_out["selected_features"] == ["NIR", "NDVI", "elevation"]
+        assert mt.predictors_result["common_feature_bands"] == ["NIR", "NDVI", "elevation"]
+        assert mt.predictors_result["feature_bands"]["historical"] == ["NIR", "NDVI", "elevation"]
+
+    @patch("luma_ge.multitemporal.RFE_CV")
+    def test_run_pipeline_normalizes_rfe_config(self, mock_rfe_cls):
+        mock_rfe = MagicMock()
+        mock_rfe.fit.return_value = mock_rfe
+        mock_rfe.get_selected_features.return_value = ["NIR", "NDVI"]
+        mock_rfe.get_ranking.return_value = {"NIR": 1, "NDVI": 1}
+        mock_rfe_cls.return_value = mock_rfe
+
+        out, *_ = self._run_mocked_pipeline(
+            periods_cfg={
+                "historical": {"start_date": 2010, "end_date": 2010, "sensor": "L5_SR"},
+                "baseline": {"start_date": 2025, "end_date": 2025, "sensor": "L8_SR"},
+            },
+            reference_period="baseline",
+            training_sources={"historical": None, "baseline": MagicMock()},
+            validation_by_period={"historical": None, "baseline": MagicMock()},
+            rfe_config={
+                "enabled": True,
+                "min_features": 6,
+                "step": 1,
+                "cv": 3,
+                "n_trees": 50,
+                "scoring": "accuracy",
+                "per_period_rfe": False,
+            },
+        )
+
+        assert out["rfe"]["selected_features"] == ["NIR", "NDVI"]
+        assert mock_rfe_cls.call_args.kwargs["n_features_to_select"] == 6
+        assert mock_rfe_cls.call_args.kwargs["scoring"] == "accuracy"
+
+    @patch("luma_ge.multitemporal.RFE_CV")
+    def test_run_pipeline_skips_disabled_rfe_config(self, mock_rfe_cls):
+        out, *_ = self._run_mocked_pipeline(
+            periods_cfg={
+                "historical": {"start_date": 2010, "end_date": 2010, "sensor": "L5_SR"},
+                "baseline": {"start_date": 2025, "end_date": 2025, "sensor": "L8_SR"},
+            },
+            reference_period="baseline",
+            training_sources={"historical": None, "baseline": MagicMock()},
+            validation_by_period={"historical": None, "baseline": MagicMock()},
+            rfe_config={"enabled": False},
+        )
+
+        assert out["rfe"] is None
+        mock_rfe_cls.assert_not_called()

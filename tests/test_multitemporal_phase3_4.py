@@ -23,7 +23,7 @@ def _make_chainable_ee_image(bands=None):
     for method in (
         "select", "rename", "addBands", "multiply", "round", "byte",
         "arrayFlatten", "toArray", "arrayArgmax", "arrayGet", "arrayReduce",
-        "remap", "classify", "clip",
+        "remap", "classify", "clip", "toFloat", "convolve",
     ):
         getattr(img, method).return_value = img
     img.bandNames.return_value.getInfo.return_value = bands or [
@@ -117,6 +117,68 @@ class TestPhase3Predictors:
         assert res["common_feature_bands"] == ["GREEN", "RED", "NIR", "elevation", "slope", "NDVI"]
         # Since histogram_matched=True, collection method must NOT be used
         mock_sc.calculate_indices_with_collection.assert_not_called()
+
+    @patch("luma_ge.multitemporal.SpectralCalculator")
+    @patch("luma_ge.multitemporal.ensure_ee_initialized")
+    def test_compute_multitemporal_predictors_uses_composite_for_pif_and_unscaled_s2(
+        self, mock_init, mock_sc_cls
+    ):
+        mock_sc = MagicMock(spec=["spyndex", "spyndex_indices", "validate_coefficients", "get_index_coefficients", "calculate_indices_with_collection"])
+        mock_sc.spyndex_indices = {"NDVI": MagicMock(bands=["N", "R"]), "EVI": MagicMock(bands=["N", "R", "B"])}
+        mock_sc.get_index_coefficients.return_value = {}
+        mock_sc.spyndex.computeIndex.return_value = _make_chainable_ee_image(["NDVI", "EVI"])
+        mock_sc_cls.return_value = mock_sc
+
+        bands = ["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"]
+        collections_payload = {
+            "periods": {
+                "historical": {"collection": MagicMock(name="l5_col"), "sensor": "L5_SR"},
+                "baseline": {"collection": MagicMock(name="s2_col"), "sensor": "S2_SR"},
+            },
+            "period_order": ["historical", "baseline"],
+        }
+
+        # Case 1: radiometric_matching='pif' (histogram_matched=False) -> must NOT bypass PIF via raw collections
+        composites_pif = {
+            "composites": {
+                "historical": _make_chainable_ee_image(bands),
+                "baseline": _make_chainable_ee_image(bands),
+            },
+            "common_bands": bands,
+            "period_order": ["historical", "baseline"],
+            "histogram_matched": False,
+            "radiometric_matching": "pif",
+        }
+        compute_multitemporal_predictors(
+            composites_by_period=composites_pif,
+            aoi=MagicMock(),
+            predictor_config={"individual_predictors": {"spectral_indices": ["NDVI", "EVI"]}},
+            collections_by_period=collections_payload,
+        )
+        mock_sc.calculate_indices_with_collection.assert_not_called()
+
+        # Case 2: radiometric_matching='none' with L5_SR + S2_SR -> L5_SR may use collection, S2_SR must use scaled composite
+        mock_sc.reset_mock()
+        mock_sc.calculate_indices_with_collection.return_value = _make_chainable_ee_image(["NDVI", "EVI"])
+        composites_none = {
+            "composites": {
+                "historical": _make_chainable_ee_image(bands),
+                "baseline": _make_chainable_ee_image(bands),
+            },
+            "common_bands": bands,
+            "period_order": ["historical", "baseline"],
+            "histogram_matched": False,
+            "radiometric_matching": "none",
+        }
+        compute_multitemporal_predictors(
+            composites_by_period=composites_none,
+            aoi=MagicMock(),
+            predictor_config={"individual_predictors": {"spectral_indices": ["NDVI", "EVI"]}},
+            collections_by_period=collections_payload,
+        )
+        # Only L5_SR (historical) uses collection; S2_SR (baseline) uses scaled composite
+        assert mock_sc.calculate_indices_with_collection.call_count == 1
+        assert mock_sc.calculate_indices_with_collection.call_args.kwargs["collection"] is collections_payload["periods"]["historical"]["collection"]
 
 
 class TestPhase4ClassificationAndAccuracy:
@@ -455,3 +517,115 @@ class TestPhase4ClassificationAndAccuracy:
             )
             assert metrics_with_ll["log_loss"] == pytest.approx(0.42)
             assert metrics_with_ll["overall_accuracy"] == pytest.approx(0.85)
+
+    @patch("luma_ge.classification.ee")
+    def test_gaussian_spatial_smoothing_before_argmax(self, mock_ee):
+        class FakeImg:
+            pass
+
+        mock_ee.Image = FakeImg
+        mock_ee.Kernel.gaussian.return_value = "gauss_k"
+
+        img = FakeImg()
+        classified_img = _make_chainable_ee_image()
+        img.classify = MagicMock(return_value=classified_img)
+
+        lulc = Generate_LULC()
+        out = lulc.classify_with_model(
+            trained_model=MagicMock(),
+            image=img,
+            mode="soft",
+            class_ids=[1, 2],
+            spatial_smoothing=True,
+            smoothing_radius=2,
+            smoothing_sigma=1.5,
+        )
+        assert out is not None
+        mock_ee.Kernel.gaussian.assert_called_once_with(
+            radius=2, sigma=1.5, units="pixels", normalize=True
+        )
+        classified_img.convolve.assert_called_once_with("gauss_k")
+
+    @patch("luma_ge.multitemporal.get_sar_data")
+    @patch("luma_ge.multitemporal.distance_calculator")
+    @patch("luma_ge.multitemporal.terrain_calculator")
+    @patch("luma_ge.multitemporal.SpectralCalculator")
+    @patch("luma_ge.multitemporal.ensure_ee_initialized")
+    def test_main_predictors_landform_distance_sar_and_availability(
+        self, mock_init, mock_sc_cls, mock_tc_cls, mock_dc_cls, mock_sar_cls
+    ):
+        from luma_ge.predictor import PredictorCalculation, predictor_catalog
+
+        # 1. check_multitemporal_availability marks VV unavailable for Landsat periods, while HH is available
+        avail_2010 = predictor_catalog.check_multitemporal_availability({
+            "historical": {"start_date": 2010, "end_date": 2010, "sensor": "L5_SR"},
+            "baseline": {"start_date": 2024, "end_date": 2024, "sensor": "L8_SR"},
+        })
+        assert avail_2010["NDVI"]["available"] is True
+        assert avail_2010["VV"]["available"] is False
+        assert avail_2010["VV"]["unavailable_periods"] == ["historical", "baseline"]
+        assert avail_2010["HH"]["available"] is True
+
+        # 2. When both periods are >= 2015 with Sentinel, VV is available
+        avail_2016 = predictor_catalog.check_multitemporal_availability({
+            "historical": {"start_date": 2016, "end_date": 2016, "sensor": "S2_SR"},
+            "baseline": {"start_date": 2025, "end_date": 2025, "sensor": "S2_SR"},
+        })
+        assert avail_2016["VV"]["available"] is True
+
+        # 3. PredictorCalculation.compute_multitemporal_predictors computes landform & distance once
+        mock_tc = MagicMock()
+        mock_tc.calculate_elevation.return_value = _make_chainable_ee_image(["elevation"])
+        mock_tc.get_landform.return_value = _make_chainable_ee_image(["landform"])
+        mock_tc_cls.return_value = mock_tc
+
+        mock_dc = MagicMock()
+        mock_dc.calculate_distance_metrics.return_value = _make_chainable_ee_image(["dist_roads", "dist_coast"])
+        mock_dc_cls.return_value = mock_dc
+
+        mock_sar = MagicMock()
+        # Simulate Sentinel-1 missing in 2010 (returns None) and present in 2025 -> must be dropped on both!
+        mock_sar.get_sentinel1.side_effect = [None, _make_chainable_ee_image(["S1_VV"])]
+        mock_sar_cls.return_value = mock_sar
+
+        mock_sc = MagicMock()
+        mock_sc.spyndex_indices = {"NDVI": MagicMock(bands=["N", "R"])}
+        mock_sc_cls.return_value = mock_sc
+
+        composites = {
+            "composites": {
+                "historical": _make_chainable_ee_image(["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"]),
+                "baseline": _make_chainable_ee_image(["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"]),
+            },
+            "common_bands": ["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"],
+            "period_order": ["historical", "baseline"],
+            "histogram_matched": True,
+        }
+        collections = {
+            "periods": {
+                "historical": {"collection": MagicMock(), "start_date": "2010-01-01", "end_date": "2010-12-31"},
+                "baseline": {"collection": MagicMock(), "start_date": "2025-01-01", "end_date": "2025-12-31"},
+            }
+        }
+        pc = PredictorCalculation.__new__(PredictorCalculation)
+        res = pc.compute_multitemporal_predictors(
+            composites_by_period=composites,
+            aoi=MagicMock(),
+            predictor_config={
+                "individual_predictors": {
+                    "elevation": True,
+                    "landform": True,
+                    "dist_roads": True,
+                    "dist_coast": True,
+                    "sentinel1": ["S1_VV"],
+                    "spectral_indices": [],
+                }
+            },
+            collections_by_period=collections,
+        )
+        assert mock_tc.get_landform.call_count == 1
+        assert mock_dc.calculate_distance_metrics.call_count == 1
+        assert "landform" in res["common_feature_bands"]
+        assert "dist_roads" in res["common_feature_bands"]
+        assert "S1_VV" not in res["common_feature_bands"]
+        assert "S1_VV" in res["skipped_indices"]

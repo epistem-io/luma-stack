@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from luma_ge.post_classification import ConsistencyAnalyzer
+from luma_ge.post_classification import consistency_analysis
 
 
 class ArrayImage:
@@ -175,7 +175,7 @@ def _patch_ee_with_array_image(mock_ee):
 
 class TestTransitionMatrixValidation:
     def test_validates_dataframe_csv_and_nested_dict(self):
-        ca = ConsistencyAnalyzer()
+        ca = consistency_analysis()
         df = pd.DataFrame(
             [
                 {"from_id": 1, "1": 1, "2": 0.5, "3": 0},
@@ -195,7 +195,7 @@ class TestTransitionMatrixValidation:
         assert res_csv["binary_matrix"] == res["binary_matrix"]
 
     def test_reports_missing_pairs_and_rejects_invalid_weights(self):
-        ca = ConsistencyAnalyzer()
+        ca = consistency_analysis()
         incomplete = {1: {1: 1, 2: 0}, 2: {1: 0, 2: 1}}
         res = ca.validate_transition_matrix(incomplete, class_ids=[1, 2, 3])
         assert res["valid"] is False
@@ -206,9 +206,10 @@ class TestTransitionMatrixValidation:
 
 
 class TestCrossTabulation:
+    @patch("luma_ge.post_classification.ee.Reducer.frequencyHistogram")
     @patch("luma_ge.post_classification.ensure_ee_initialized")
-    def test_cross_tabulate_decodes_counts_and_masks_inconsistent(self, mock_init):
-        ca = ConsistencyAnalyzer()
+    def test_cross_tabulate_decodes_counts_and_masks_inconsistent(self, mock_init, mock_freq_hist):
+        ca = consistency_analysis()
         past_map = MagicMock()
         future_map = MagicMock()
         code_img = MagicMock()
@@ -263,7 +264,7 @@ class TestHMMViterbiAndRuleReclassify:
     @patch("luma_ge.post_classification.ee")
     def test_hmm_anchored_map_math_with_scheme_band_names_and_rule_override(self, mock_ee, mock_init):
         _patch_ee_with_array_image(mock_ee)
-        ca = ConsistencyAnalyzer()
+        ca = consistency_analysis()
 
         # 3 classes: 1=Forest, 2=Cropland, 3=Urban
         # Matrix: 3->1 forbidden (0.0); 1->1 weighted 0.9, 2->1 weighted 0.2
@@ -322,7 +323,7 @@ class TestHMMViterbiAndRuleReclassify:
     @patch("luma_ge.post_classification.ee")
     def test_joint_viterbi_3_period_finds_global_optimum(self, mock_ee, mock_init):
         _patch_ee_with_array_image(mock_ee)
-        ca = ConsistencyAnalyzer()
+        ca = consistency_analysis()
 
         # Allowed chain: 1->1, 1->2, 2->2, 2->3, 3->3 (cannot revert 2->1 or 3->1/2)
         matrix = {
@@ -356,7 +357,7 @@ class TestHMMViterbiAndRuleReclassify:
     @patch("luma_ge.post_classification.ee")
     def test_rule_based_fallback_and_backward_multitemporal_propagation(self, mock_ee, mock_init):
         _patch_ee_with_array_image(mock_ee)
-        ca = ConsistencyAnalyzer()
+        ca = consistency_analysis()
 
         matrix = {
             1: {1: 1, 2: 1, 3: 1},
