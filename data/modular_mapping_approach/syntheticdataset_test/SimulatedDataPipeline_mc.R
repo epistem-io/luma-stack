@@ -1,38 +1,56 @@
 library(dplyr)
 
-# Binary variables 
-BooleanPrimitive <- c(0, 1) 
+# 1. General settings ------------------------------------------------------------------
 
-# Vegetation height: # Every integer value from 0 to 50 metres 
-VegetationHeightPrimitive <- 0:50 
+# number of synthetic observations to generate (before QC)
 
-# Vegetation canopy cover:
-CanopyCoverPrimitive <- (0:100) / 100 
+n <- 750000
 
-# Elevation: 
-ElevationPrimitive <- 0:5000 
+# Relative selection weights for each dominant land-cover class
 
-# Categorical variable 
-PlantSpreadingPrimitive <- c( "unevenlySpread", "regularRows")
+DOMINANT_WEIGHTS <- c(
+  tree      = 1,
+  palm      = 1,
+  grass     = 1,
+  waterbody = 1,
+  builtup   = 1,
+  baresoil  = 1
+)
 
-# save all primitive value type in a list
+# 2. Define primitive value types ------------------------------------------------------------------
+
+# Binary variables
+BooleanPrimitive <- c(0, 1)
+
+# Vegetation height integer value from 0 to 50 metres
+VegetationHeightPrimitive <- 0:50
+
+# Vegetation canopy cover 0 to 1 in steps of 0.01
+CanopyCoverPrimitive <- (0:100) / 100
+
+# Elevation (metres)
+# ElevationPrimitive <- 0:5000
+
+# # Categorical variable
+# PlantSpreadingPrimitive <- c("unevenlySpread", "regularRows")
+
 Variables <- list(
   
-  waterbody_dominance = BooleanPrimitive,
-  aquaculture = BooleanPrimitive,
-  builtup_dominance = BooleanPrimitive,
-  bareSoil_dominance = BooleanPrimitive,
-  mining = BooleanPrimitive,
-  herb_dominance = BooleanPrimitive,
-  palm_dominance = BooleanPrimitive,
-  tree_dominance = BooleanPrimitive,
+  # waterbody_dominance = BooleanPrimitive,
+  # builtup_dominance = BooleanPrimitive,
+  # baresoil_dominance = BooleanPrimitive,
+  # grass_dominance = BooleanPrimitive,
+  # palm_dominance = BooleanPrimitive,
+  # tree_dominance = BooleanPrimitive,
+  aquaculture_presence = BooleanPrimitive,
+  mining_presence = BooleanPrimitive,
   
   vegetation_height = VegetationHeightPrimitive,
   
-  agricultural_activity = BooleanPrimitive,
+  agricultural_activity_presence = BooleanPrimitive,
   mangrove_presence = BooleanPrimitive,
   rubber_presence = BooleanPrimitive,
-  other_species_presence = BooleanPrimitive,
+  # other_species_presence = BooleanPrimitive,
   coffee_presence = BooleanPrimitive,
   cacao_presence = BooleanPrimitive,
   oilpalm_presence = BooleanPrimitive,
@@ -42,121 +60,141 @@ Variables <- list(
   
   vegetation_canopy_cover = CanopyCoverPrimitive,
   
-  elevation = ElevationPrimitive,
+  # elevation = ElevationPrimitive,
   
   road_presence = BooleanPrimitive,
-  wetland = BooleanPrimitive,
-  
-  plant_horizonal_spreading = PlantSpreadingPrimitive
+  wetland_presence = BooleanPrimitive
+  # plant_horizonal_spreading = PlantSpreadingPrimitive
 )
 
-# generate all possible combination
+# 3. Generate synthetic observations ------------------------------------------------------------------
 
 set.seed(123)
 
-# number of synthetic observations to generate
-n <- 750000
+# sample independently from each variable's possible values
+SyntheticData <- data.frame(
+  id = seq_len(n),
+  lapply(
+    Variables,
+    function(x) {
+      x[sample.int(length(x), size = n, replace = TRUE)]
+    }
+  ),
+  check.names = FALSE
+)
+# 4. Generate land-cover proportions --------------------------------------------------
 
-# sample independently from each variable's possible values 
+types <- names(DOMINANT_WEIGHTS)
+k <- length(types)
 
-SyntheticData <- data.frame( 
-  id = seq_len(n), 
-  lapply( 
-    Variables, 
-    function(x) { 
-      sample(x, 
-             size = n, 
-             replace = TRUE) 
-      } 
-    ), 
-  check.names = FALSE )
+# Initialise proportion matrix
+proportions <- matrix(0, n, k,
+                      dimnames = list(NULL, paste0(types, "_proportion")))
 
-summary(SyntheticData)
+# Randomly assign one class to receive more than 50%
+dominant <- sample(seq_len(k), n, replace = TRUE,
+                   prob = DOMINANT_WEIGHTS)
 
-# quality control check 1
+# Generate dominant proportions between 0.5 and 1
+p_dom <- 0.5 + 0.5 * runif(n)
 
-# Proportional value first of each element
-# generate a fake proportional value from 0 to 100 (divided by 100 later) for each object ending with _dominance (example, waterbody_proportion)
-# all primitives ending with _proportion cannot sum more than 1
-# if there are primitives that has value more than 0.5, then the corresponding _dominance should be assigned to 1
-# in theory, there should only be one _dominance primitive with value of 1
-set.seed(123)
-SyntheticData <- SyntheticData %>%
-  mutate(
-    tree_proportion = runif(n()),
-    palm_proportion = runif(n()),
-    herb_proportion = runif(n()),
-    waterbody_proportion = runif(n()),
-    builtup_proportion = runif(n()),
-    bareSoil_proportion = runif(n())
-  )
-SyntheticData <- SyntheticData %>%
-  mutate(
-    proportion_sum = tree_proportion + palm_proportion + herb_proportion + 
-      waterbody_proportion + builtup_proportion + bareSoil_proportion,
-    tree_proportion = tree_proportion / proportion_sum,
-    palm_proportion = palm_proportion / proportion_sum,
-    herb_proportion = herb_proportion / proportion_sum,
-    waterbody_proportion = waterbody_proportion / proportion_sum,
-    builtup_proportion = builtup_proportion / proportion_sum,
-    bareSoil_proportion = bareSoil_proportion / proportion_sum,
-    proportion_sum = NULL  # Remove helper column
-  )
-
-# Assign dominance (value = 1) only to the vegetation type with highest proportion
-SyntheticData <- SyntheticData %>%
-  mutate(
-    # Reset all dominance variables to 0
-    tree_dominance = 0,
-    palm_dominance = 0,
-    herb_dominance = 0,
-    waterbody_dominance = 0,
-    builtup_dominance = 0,
-    bareSoil_dominance = 0,
-    
-    # Set dominance = 1 only if proportion > 0.5
-    tree_dominance = ifelse(tree_proportion > 0.5, 1, 0),
-    palm_dominance = ifelse(palm_proportion > 0.5, 1, 0),
-    herb_dominance = ifelse(herb_proportion > 0.5, 1, 0),
-    waterbody_dominance = ifelse(waterbody_proportion > 0.5, 1, 0),
-    builtup_dominance = ifelse(builtup_proportion > 0.5, 1, 0),
-    bareSoil_dominance = ifelse(bareSoil_proportion > 0.5, 1, 0)
-  )
-
-
-# Verify QC1: Check that exactly one dominance = 1 per row
-dominance_cols <- c("tree_dominance", "palm_dominance", "herb_dominance", 
-                    "waterbody_dominance", "builtup_dominance", "bareSoil_dominance")
-dominance_sum <- rowSums(SyntheticData[, dominance_cols])
-
-if (all(dominance_sum == 1)) {
-  print(" QC1 PASSED: Exactly one dominance variable = 1 per row")
-} else {
-  print(paste(" QC1 FAILED: Found", sum(dominance_sum != 1), "rows with incorrect dominance count"))
+# Distribute the remaining proportion among the other classes
+for (j in seq_len(k)) {
+  idx <- which(dominant == j)
+  if (length(idx) == 0) next
+  
+  g <- matrix(rgamma(length(idx) * (k - 1), shape = 1),
+              nrow = length(idx))
+  
+  proportions[idx, j] <- p_dom[idx]
+  proportions[idx, -j] <- g / rowSums(g) * (1 - p_dom[idx])
 }
 
-# insert code here
+# Derive dominance from proportions
 
-# quality control check 2
+dominance <- 1L * (proportions > 0.5)
+colnames(dominance) <- paste0(types, "_dominance")
+dominance_cols <- colnames(dominance)
 
-# remove impossible combination (independent of definition, just physically impossible)
-# 1.if tree_proportion AND palm_proportion AND herb_proportion are 0, then vegetation_height should also be 0
+# Append proportions and dominance indicators to dataset
+SyntheticData <- bind_cols(
+  SyntheticData,
+  as.data.frame(proportions),
+  as.data.frame(dominance)
+)
+summary(SyntheticData)
+
+# 5. Apply primitive consistency criteria --------------------------------------------------
+
+# QC1: canopy cover > 0.5 with baresoil, builtup or waterbody dominance
+# QC2: mangrove_presence = 1 but wetland_presence = 0
+# QC3: aquaculture_presence = 1 but waterbody_dominance = 0
+# QC4: vegetation_height < 3 but tree_dominance = 1
+# QC5: vegetation_canopy_cover = 1 but mining_presence = 1
+# QC6: vegetation_canopy_cover = 1 but road_presence = 1
+
 
 SyntheticData <- SyntheticData %>%
   mutate(
-    vegetation_height = case_when(
-      tree_proportion == 0 & palm_proportion == 0 & herb_proportion == 0 ~ 0,
-      TRUE ~ vegetation_height
-    )
+    qc_fail_1 = vegetation_canopy_cover > 0.5 &
+      (baresoil_dominance == 1 | builtup_dominance == 1 |
+         waterbody_dominance == 1),
+    qc_fail_2 = mangrove_presence == 1 & wetland_presence == 0,
+    # qc_fail_3 = aquaculture_presence == 1 & waterbody_dominance == 0,
+    # qc_fail_4 = vegetation_height < 3 & tree_dominance == 1,
+    qc_fail_5 = vegetation_canopy_cover == 1 & mining_presence == 1,
+    qc_fail_6 = vegetation_canopy_cover == 1 & road_presence == 1
   )
 
-# 2: If vegetation_height = 0, then vegetation_canopy_cover should be 0
+# QC summary
+qc_cols <- grep("^qc_fail_", names(SyntheticData), value = TRUE)
+
+qc_summary <- data.frame(
+  condition = qc_cols,
+  rows_flagged = colSums(SyntheticData[qc_cols])
+)
+
+print(qc_summary)
+
+# Remove every row flagged by at least one rule, then drop helper columns
+n_before <- nrow(SyntheticData)
+
 SyntheticData <- SyntheticData %>%
-  mutate(
-    vegetation_canopy_cover = case_when(
-      vegetation_height == 0 ~ 0,
-      TRUE ~ vegetation_canopy_cover
-    )
-  )
+  filter(!if_any(starts_with("qc_fail_"))) %>%
+  select(-starts_with("qc_fail_"))
 
-write.csv(SyntheticData, "synthetic_monte_carlo_v2.csv", row.names = FALSE )
+n_after <- nrow(SyntheticData)
+cat("Rows before QC:", n_before, "\n")
+cat("Rows removed  :", n_before - n_after, "\n")
+cat("Rows remaining:", n_after, "\n")
+
+# Optional: final check ------------------------------------------------------------------
+
+stopifnot(
+  all(rowSums(SyntheticData[, dominance_cols]) <= 1),
+  !any(SyntheticData$vegetation_canopy_cover > 0.5 &
+         (SyntheticData$baresoil_dominance == 1 |
+            SyntheticData$builtup_dominance == 1 |
+            SyntheticData$waterbody_dominance == 1)),
+  !any(SyntheticData$mangrove_presence == 1 & SyntheticData$wetland_presence == 0),
+  # !any(SyntheticData$aquaculture_presence == 1 & SyntheticData$waterbody_dominance == 0),
+  # !any(SyntheticData$vegetation_height < 3 & SyntheticData$tree_dominance == 1),
+  !any(SyntheticData$vegetation_canopy_cover == 1 & SyntheticData$mining_presence == 1),
+  !any(SyntheticData$vegetation_canopy_cover == 1 & SyntheticData$road_presence == 1),
+  # dominance flags must agree with the proportions
+  all((SyntheticData$tree_proportion > 0.5)  == (SyntheticData$tree_dominance == 1)),
+  all((SyntheticData$palm_proportion > 0.5)  == (SyntheticData$palm_dominance == 1)),
+  all((SyntheticData$grass_proportion > 0.5) == (SyntheticData$grass_dominance == 1)),
+  all((SyntheticData$waterbody_proportion > 0.5) == (SyntheticData$waterbody_dominance == 1)),
+  all((SyntheticData$builtup_proportion > 0.5)   == (SyntheticData$builtup_dominance == 1)),
+  all((SyntheticData$baresoil_proportion > 0.5)  == (SyntheticData$baresoil_dominance == 1))
+)
+print("All QC checks PASSED")
+
+# Share of each dominant type in the final data
+cat("\nDominant type share after QC (%):\n")
+print(round(100 * colMeans(SyntheticData[, dominance_cols]), 1))
+
+# Save -----------------------------------------------------------------
+
+write.csv(SyntheticData, "synthetic_monte_carlo_v5.csv", row.names = FALSE)
