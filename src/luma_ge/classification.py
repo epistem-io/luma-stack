@@ -232,8 +232,7 @@ class FeatureExtraction:
 
     ############################## 3. Multitemporal Feature Extraction ###########################
     #wrapper to perform sample extraction on multitemporal analysis workflow
-    def extract_multitemporal_samples(
-        self,
+    def extract_multitemporal_samples(self,
         predictor_stacks: Dict[str, ee.Image],
         training_splits: Dict[str, Any],
         class_property: str = 'class_id',
@@ -698,13 +697,13 @@ class Generate_LULC:
             raise ValueError("image must be an ee.Image")
         if mode not in ('hard', 'soft', 'multiprobability'):
             raise ValueError(f"mode must be 'hard', 'soft', or 'multiprobability', got '{mode}'")
-
+        #if hard classification is used, use img classify
         if mode == 'hard':
             return image.classify(trained_model)
 
         if not class_ids:
             raise ValueError("class_ids (sorted list of integer class IDs) is required for soft/multiprobability transfer.")
-
+        #if multiprobability is used, follow this workflow
         sorted_ids = sorted(int(c) for c in class_ids)
         prob_band_names, _ = build_prob_band_names(sorted_ids, class_names=class_names)
         raw_prob_img = image.classify(trained_model)

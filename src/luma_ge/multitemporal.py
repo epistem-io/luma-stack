@@ -160,7 +160,29 @@ def _extract_predictor_selections(predictor_config: Dict[str, Any]) -> Dict[str,
 
     ind = (predictor_config.get('individual_predictors') or {}) if 'individual_predictors' in predictor_config else {}
     terrain_all = bool(predictor_config.get('terrain', False))
-    dist_all = bool(predictor_config.get('distance', False) or ind.get('distance', False))
+
+    dist_selected = {'dist_roads': False, 'dist_coast': False, 'dist_settlement': False}
+    _dist_aliases = {
+        'dist_roads': 'dist_roads', 'roads': 'dist_roads', 'road': 'dist_roads',
+        'dist_coast': 'dist_coast', 'coast': 'dist_coast', 'coastline': 'dist_coast',
+        'dist_settlement': 'dist_settlement', 'settlement': 'dist_settlement', 'settlements': 'dist_settlement',
+    }
+    for raw_dist in (predictor_config.get('distance'), ind.get('distance')):
+        if raw_dist is True:
+            for k in dist_selected:
+                dist_selected[k] = True
+        elif isinstance(raw_dist, str):
+            mapped = _dist_aliases.get(raw_dist.strip().lower())
+            if mapped:
+                dist_selected[mapped] = True
+        elif isinstance(raw_dist, (list, tuple, set)):
+            for item in raw_dist:
+                mapped = _dist_aliases.get(str(item).strip().lower())
+                if mapped:
+                    dist_selected[mapped] = True
+    for k in ('dist_roads', 'dist_coast', 'dist_settlement'):
+        if k in ind:
+            dist_selected[k] = bool(ind[k])
 
     raw_indices = list(
         (ind.get('spectral_indices') if 'individual_predictors' in predictor_config else predictor_config.get('spectral_indices'))
@@ -205,9 +227,9 @@ def _extract_predictor_selections(predictor_config: Dict[str, Any]) -> Dict[str,
         'slope': bool(ind.get('slope', terrain_all)),
         'aspect': bool(ind.get('aspect', terrain_all)),
         'landform': bool(ind.get('landform', predictor_config.get('landform', False))),
-        'dist_roads': bool(ind.get('dist_roads', dist_all)),
-        'dist_coast': bool(ind.get('dist_coast', dist_all)),
-        'dist_settlement': bool(ind.get('dist_settlement', dist_all)),
+        'dist_roads': dist_selected['dist_roads'],
+        'dist_coast': dist_selected['dist_coast'],
+        'dist_settlement': dist_selected['dist_settlement'],
         's1_bands': s1_bands,
         'palsar_bands': palsar_bands,
         'spectral_indices': spectral_indices,
@@ -708,6 +730,8 @@ class MultitemporalAnalysis:
         self.classification_result: Optional[Dict[str, Any]] = None #module 6
         self.accuracy_result: Optional[Dict[str, Any]] = None #module 7
         self.mode: Optional[str] = None
+        self.canonical_class_field: Optional[str] = None
+        self.canonical_class_name_field: Optional[str] = None
 
     #gateway to module 1 (wrapper for data_acquisition and imagery_correction)
     def acquire_imagery(
@@ -868,13 +892,20 @@ class MultitemporalAnalysis:
         self,
         training_sources: Dict[str, Any],
         landcover_df: Optional[Any] = None,
-        class_field: Optional[str] = None,
+        class_field: Optional[Union[str, Dict[str, str]]] = None,
         use_class_ids: bool = True,
         min_samples: int = 20,
+        class_name_field: Optional[Union[str, Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Load and validate 1-or-N training datasets (`Module 3`), automatically
         detecting ``'model_transfer'`` vs ``'batch'`` mode.
+
+        ``class_field`` (and optional ``class_name_field``) may be either a single
+        shared property name or a per-period mapping ``{period_label: field_name}``.
+        When a period is missing ``class_field``, ``LoadMultitemporalTrainData``
+        attempts safe auto-detection against ``landcover_df`` and normalizes all
+        periods to the ``reference_period``'s canonical field name.
 
         Train/test stratified splitting is performed downstream inside
         ``extract_features()`` via ``FeatureExtraction.stratified_split()``.
@@ -891,8 +922,17 @@ class MultitemporalAnalysis:
             class_field=class_field,
             use_class_ids=use_class_ids,
             min_samples=min_samples,
+            class_name_field=class_name_field,
         )
         self.mode = self.training_result['mode']
+        self.canonical_class_field = self.training_result.get('canonical_class_field')
+        if isinstance(class_name_field, dict):
+            self.canonical_class_name_field = (
+                class_name_field.get(self.reference_period)
+                or next((v for v in class_name_field.values() if v), None)
+            )
+        else:
+            self.canonical_class_name_field = class_name_field
         self.feature_extraction_result = None
         return self.training_result
     #predictor checks
@@ -902,8 +942,8 @@ class MultitemporalAnalysis:
     #separability analysis (module 4)
     def check_separability(
         self,
-        class_property: str = 'class_id',
-        class_name_property: Optional[str] = None,
+        class_property: Union[str, Dict[str, str]] = 'class_id',
+        class_name_property: Optional[Union[str, Dict[str, str]]] = None,
         region: Optional[Any] = None,
         scale: Optional[int] = None,
         max_pixels_per_class: int = 5000,
@@ -920,6 +960,59 @@ class MultitemporalAnalysis:
             raise RuntimeError("Call load_training_data() before check_separability().")
 
         from .sample_data_quality import sample_quality
+        from .sample_data import normalize_class_properties
+
+        eff_class_prop = (
+            self.canonical_class_field
+            if isinstance(class_property, dict) and self.canonical_class_field
+            else (
+                class_property.get(self.reference_period)
+                or next((v for v in class_property.values() if v), 'class_id')
+                if isinstance(class_property, dict)
+                else class_property
+            )
+        )
+        if isinstance(class_name_property, dict):
+            eff_name_prop = (
+                class_name_property.get(self.reference_period)
+                or next((v for v in class_name_property.values() if v), None)
+            )
+        else:
+            eff_name_prop = class_name_property
+
+        # Ensure any period missing eff_name_prop is enriched from landcover_df (or dict mapping)
+        training_by_period = self.training_result['training_by_period']
+        if eff_name_prop and (self.landcover_df is not None or isinstance(class_name_property, dict)):
+            enriched_training = {}
+            for lbl, entry in training_by_period.items():
+                if entry is None:
+                    enriched_training[lbl] = None
+                    continue
+                td_obj = entry['training_data'] if isinstance(entry, dict) else entry
+                src_name = class_name_property.get(lbl) if isinstance(class_name_property, dict) else None
+                avail_props = None
+                if isinstance(td_obj, ee.FeatureCollection):
+                    try:
+                        avail_props = list(td_obj.first().propertyNames().getInfo() or [])
+                    except Exception:
+                        avail_props = None
+                td_norm = normalize_class_properties(
+                    td_obj,
+                    src_field=eff_class_prop,
+                    canonical_field=eff_class_prop,
+                    use_class_ids=True,
+                    src_name_field=src_name,
+                    canonical_name_field=eff_name_prop,
+                    landcover_df=self.landcover_df,
+                    available_props=avail_props,
+                )
+                if isinstance(entry, dict):
+                    new_entry = dict(entry)
+                    new_entry['training_data'] = td_norm
+                    enriched_training[lbl] = new_entry
+                else:
+                    enriched_training[lbl] = td_norm
+            training_by_period = enriched_training
 
         geom = region
         if geom is None:
@@ -932,10 +1025,10 @@ class MultitemporalAnalysis:
         )
         self.separability_result = sample_quality.run_multitemporal_separability(
             composites_by_period=img_source,
-            training_by_period=self.training_result['training_by_period'],
-            class_property=class_property,
+            training_by_period=training_by_period,
+            class_property=eff_class_prop,
             region=geom,
-            class_name_property=class_name_property, # type: ignore
+            class_name_property=eff_name_prop, # type: ignore
             scale=scale or self.scale,
             max_pixels_per_class=max_pixels_per_class,
             method=method,
@@ -1209,7 +1302,7 @@ class MultitemporalAnalysis:
     def assess_accuracy(
         self,
         validation_by_period: Dict[str, Optional[ee.FeatureCollection]],
-        class_property: str = 'class_id',
+        class_property: Union[str, Dict[str, str]] = 'class_id',
         scale: Optional[int] = None,
         confidence: float = 0.95,
         required_periods: Optional[Sequence[str]] = None,
@@ -1230,6 +1323,7 @@ class MultitemporalAnalysis:
             confidence=confidence,
             required_periods=req,
             period_order=self.period_order,
+            landcover_df=self.landcover_df,
         )
         return self.accuracy_result
     
@@ -1240,8 +1334,8 @@ class MultitemporalAnalysis:
         landcover_df: Any,
         predictor_config: Dict[str, Any],
         validation_by_period: Optional[Dict[str, Optional[ee.FeatureCollection]]] = None,
-        class_field: str = 'class_id',
-        class_name_property: Optional[str] = None,
+        class_field: Union[str, Dict[str, str]] = 'class_id',
+        class_name_property: Optional[Union[str, Dict[str, str]]] = None,
         use_class_ids: bool = True,
         min_samples: int = 20,
         train_split_pct: float = 0.7,
@@ -1272,10 +1366,20 @@ class MultitemporalAnalysis:
             class_field=class_field,
             use_class_ids=use_class_ids,
             min_samples=min_samples,
+            class_name_field=class_name_property,
+        )
+        resolved_class_field = (
+            self.canonical_class_field
+            or (
+                class_field.get(self.reference_period)
+                or next((v for v in class_field.values() if v), 'class_id')
+                if isinstance(class_field, dict)
+                else class_field
+            )
         )
         self.compute_predictors(predictor_config=predictor_config)
         self.extract_features(
-            class_property=class_field,
+            class_property=resolved_class_field,
             tile_scale=tile_scale,
             train_ratio=train_split_pct,
             seed=random_state if seed == 0 else seed,
@@ -1284,18 +1388,18 @@ class MultitemporalAnalysis:
             rfe_kwargs = dict(rfe_config)
             rfe_enabled = rfe_kwargs.pop('enabled', True)
             if rfe_enabled:
-                rfe_kwargs.setdefault('class_property', class_field)
+                rfe_kwargs.setdefault('class_property', resolved_class_field)
                 rfe_kwargs.setdefault('verbose', verbose)
                 self.run_feature_selection(**rfe_kwargs)
         if run_separability:
             self.check_separability(
-                class_property=class_field,
+                class_property=resolved_class_field,
                 class_name_property=class_name_property,
                 include_silhouette=include_silhouette,
                 use_predictors=include_silhouette,
             )
         self.run_classification(
-            class_property=class_field,
+            class_property=resolved_class_field,
             classification_type=classification_type,
             soft_mode=soft_mode,
             ntrees=ntrees,

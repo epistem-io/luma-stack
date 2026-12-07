@@ -6,7 +6,7 @@ This module provides training data loading and processing functionality.
 import pandas as pd
 import geopandas as gpd
 import ee
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple, Union
 import logging
 from shapely.geometry import shape
 from .ee_config import ensure_ee_initialized
@@ -65,6 +65,236 @@ def _filter_gdf_by_aoi(training_gdf: gpd.GeoDataFrame, aoi_geometry: Any) -> gpd
         return training_gdf.iloc[0:0].copy()
     mask = training_gdf.geometry.intersects(aoi_geom)
     return training_gdf.loc[mask].copy()
+
+
+_IGNORED_AUTO_FIELDS = frozenset({
+    'geometry', 'index', 'fid', 'objectid', 'oid', 'gid', 'orig_fid',
+    'shape_area', 'shape_leng', 'shape_length', 'system:index', 'system:time_start',
+})
+_CLASS_FIELD_HINTS = ('id_kelas', 'class_id', 'kelas', 'class', 'lulc', 'tupla', 'code', 'id')
+_SCHEME_NAME_COLUMNS = ('Land Cover Class', 'Class Name', 'LULC_Type', 'class_name', 'class')
+
+
+def _extract_scheme_id_name_map(
+    landcover_df: Optional[pd.DataFrame],
+) -> Tuple[List[int], Dict[int, str], set]:
+    """Extract valid integer IDs, ``{id: name}`` mapping, and lowercased valid names from ``landcover_df``."""
+    valid_ids: List[int] = []
+    id_to_name: Dict[int, str] = {}
+    valid_names_lower: set = set()
+    if landcover_df is None or not isinstance(landcover_df, pd.DataFrame) or landcover_df.empty:
+        return valid_ids, id_to_name, valid_names_lower
+
+    name_col = next((c for c in _SCHEME_NAME_COLUMNS if c in landcover_df.columns), None)
+    if 'ID' in landcover_df.columns:
+        for _, row in landcover_df.iterrows():
+            raw_id = row['ID']
+            if pd.isna(raw_id):
+                continue
+            try:
+                cid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            valid_ids.append(cid)
+            if name_col is not None and not pd.isna(row[name_col]):
+                cname = str(row[name_col]).strip()
+                id_to_name[cid] = cname
+                valid_names_lower.add(cname.lower())
+    elif name_col is not None:
+        for val in landcover_df[name_col].dropna().tolist():
+            valid_names_lower.add(str(val).strip().lower())
+
+    return valid_ids, id_to_name, valid_names_lower
+
+
+def _field_hint_priority(col_name: str) -> int:
+    """Higher score for column names that resemble land-cover class fields."""
+    low = str(col_name).strip().lower()
+    for idx, token in enumerate(_CLASS_FIELD_HINTS):
+        if low == token:
+            return 100 - idx
+    for idx, token in enumerate(_CLASS_FIELD_HINTS):
+        if token in low:
+            return 50 - idx
+    return 0
+
+
+def _score_candidate_values(
+    values: List[Any],
+    valid_id_set: set,
+    valid_names_lower: set,
+    use_class_ids: bool,
+) -> float:
+    """Return fraction of distinct non-null values matching the scheme, or -1.0 if incompatible."""
+    non_null = [v for v in values if v is not None and not (isinstance(v, float) and pd.isna(v))]
+    if not non_null:
+        return -1.0
+
+    if use_class_ids:
+        if not valid_id_set:
+            return -1.0
+        matched = 0
+        for v in non_null:
+            if isinstance(v, bool):
+                return -1.0
+            try:
+                fv = float(v)
+                if not fv.is_integer():
+                    return -1.0
+                iv = int(fv)
+            except (TypeError, ValueError):
+                return -1.0
+            if iv in valid_id_set:
+                matched += 1
+        return matched / len(non_null)
+
+    if not valid_names_lower:
+        return -1.0
+    matched = sum(1 for v in non_null if str(v).strip().lower() in valid_names_lower)
+    return matched / len(non_null)
+
+
+def detect_matching_class_field(
+    obj: Any,
+    landcover_df: Optional[pd.DataFrame],
+    use_class_ids: bool = True,
+    available_props: Optional[List[str]] = None,
+    min_match_rate: float = 0.8,
+) -> Optional[str]:
+    """
+    Auto-detect which column/property on a ``GeoDataFrame`` or ``ee.FeatureCollection``
+    matches ``landcover_df`` class IDs (or class names), ignoring system/FID columns.
+    """
+    valid_ids, _, valid_names_lower = _extract_scheme_id_name_map(landcover_df)
+    valid_id_set = set(valid_ids)
+    if use_class_ids and not valid_id_set:
+        return None
+    if not use_class_ids and not valid_names_lower:
+        return None
+
+    if isinstance(obj, gpd.GeoDataFrame):
+        candidates = [
+            c for c in obj.columns
+            if str(c).strip().lower() not in _IGNORED_AUTO_FIELDS
+            and not str(c).startswith('system:')
+        ]
+        # Sort by class-name hint priority so exact/class-like columns win ties
+        candidates.sort(key=_field_hint_priority, reverse=True)
+        best_col = None
+        best_score = -1.0
+        for col in candidates:
+            vals = obj[col].dropna().unique().tolist()
+            score = _score_candidate_values(vals, valid_id_set, valid_names_lower, use_class_ids)
+            if score >= min_match_rate and score > best_score:
+                best_score = score
+                best_col = col
+                if best_score == 1.0 and _field_hint_priority(col) > 0:
+                    break
+        return best_col
+
+    if isinstance(obj, ee.FeatureCollection):
+        props = list(available_props) if available_props is not None else list(obj.first().propertyNames().getInfo() or [])
+        candidates = [
+            p for p in props
+            if str(p).strip().lower() not in _IGNORED_AUTO_FIELDS
+            and not str(p).startswith('system:')
+        ]
+        candidates.sort(key=_field_hint_priority, reverse=True)
+        best_col = None
+        best_score = -1.0
+        for prop in candidates:
+            try:
+                vals = obj.aggregate_array(prop).distinct().getInfo() or []
+            except Exception:
+                continue
+            score = _score_candidate_values(vals, valid_id_set, valid_names_lower, use_class_ids)
+            if score >= min_match_rate and score > best_score:
+                best_score = score
+                best_col = prop
+                if best_score == 1.0 and _field_hint_priority(prop) > 0:
+                    break
+        return best_col
+
+    return None
+
+
+def normalize_class_properties(
+    obj: Any,
+    src_field: str,
+    canonical_field: str,
+    use_class_ids: bool = True,
+    src_name_field: Optional[str] = None,
+    canonical_name_field: Optional[str] = None,
+    landcover_df: Optional[pd.DataFrame] = None,
+    available_props: Optional[List[str]] = None,
+) -> Any:
+    """
+    Normalize a period's ``GeoDataFrame`` or ``ee.FeatureCollection`` so its class ID
+    property matches ``canonical_field`` (and optionally populates ``canonical_name_field``
+    from ``src_name_field`` or ``landcover_df``).
+    """
+    _, id_to_name, _ = _extract_scheme_id_name_map(landcover_df)
+
+    if isinstance(obj, gpd.GeoDataFrame):
+        out = obj.copy()
+        if src_field != canonical_field and src_field in out.columns:
+            col_vals = out[src_field]
+            if use_class_ids:
+                num_vals = pd.to_numeric(col_vals, errors='coerce')
+                if not num_vals.isna().all():
+                    col_vals = num_vals.astype('Int64')
+            out[canonical_field] = col_vals
+
+        if canonical_name_field and canonical_name_field not in out.columns:
+            if src_name_field and src_name_field in out.columns:
+                out[canonical_name_field] = out[src_name_field]
+            elif use_class_ids and id_to_name and canonical_field in out.columns:
+                out[canonical_name_field] = out[canonical_field].map(
+                    lambda v: id_to_name.get(int(v), '') if pd.notna(v) else ''
+                )
+        return out
+
+    if isinstance(obj, ee.FeatureCollection):
+        props_set = set(available_props) if available_props is not None else set()
+        need_id_rename = src_field != canonical_field
+        need_name_copy = bool(
+            canonical_name_field
+            and canonical_name_field not in props_set
+            and src_name_field
+            and src_name_field in props_set
+        )
+        need_name_enrich = bool(
+            canonical_name_field
+            and canonical_name_field not in props_set
+            and not need_name_copy
+            and use_class_ids
+            and id_to_name
+        )
+
+        if not (need_id_rename or need_name_copy or need_name_enrich):
+            return obj
+
+        name_dict_ee = (
+            ee.Dictionary({str(k): str(v) for k, v in id_to_name.items()})
+            if need_name_enrich
+            else None
+        )
+
+        def _normalize_feature(ft):
+            updates = {}
+            if need_id_rename:
+                raw_val = ft.get(src_field)
+                updates[canonical_field] = ee.Number(raw_val).int() if use_class_ids else raw_val
+            if need_name_copy:
+                updates[canonical_name_field] = ft.get(src_name_field)
+            elif need_name_enrich and name_dict_ee is not None:
+                id_val = ft.get(src_field) if need_id_rename else ft.get(canonical_field)
+                updates[canonical_name_field] = name_dict_ee.get(ee.Number(id_val).int().format(), '')
+            return ft.set(updates)
+
+        return obj.map(_normalize_feature)
+
+    return obj
 
 
 class SyncTrainData:
@@ -578,9 +808,10 @@ class SyncTrainData:
         aoi_geometry: Any = None,
         period_order: Optional[List[str]] = None,
         reference_period: str = 'baseline',
-        class_field: Optional[str] = None,
+        class_field: Optional[Union[str, Dict[str, str]]] = None,
         use_class_ids: bool = True,
         min_samples: int = 20,
+        class_name_field: Optional[Union[str, Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Load and validate training data across multitemporal periods against a
@@ -681,9 +912,43 @@ class SyncTrainData:
 
         training_by_period: Dict[str, Dict[str, Any]] = {}
         validation_summary: Dict[str, Dict[str, Any]] = {}
+        field_mapping: Dict[str, Dict[str, Any]] = {}
 
-        for label in provided_periods:
+        # Resolve canonical target class_field & optional class_name_field (anchored to reference_period)
+        if isinstance(class_field, dict):
+            canonical_class_field: Optional[str] = (
+                class_field.get(reference_period)
+                or next((v for v in class_field.values() if v), None)
+            )
+        else:
+            canonical_class_field = class_field
+
+        if isinstance(class_name_field, dict):
+            canonical_name_field: Optional[str] = (
+                class_name_field.get(reference_period)
+                or next((v for v in class_name_field.values() if v), None)
+            )
+        else:
+            canonical_name_field = class_name_field
+
+        # Process reference_period first when canonical_class_field is None so non-reference periods align to it
+        ordered_load = (
+            [reference_period] + [p for p in provided_periods if p != reference_period]
+            if reference_period in provided_periods
+            else list(provided_periods)
+        )
+
+        for label in ordered_load:
             src = training_sources[label]
+            explicit_period_field = (
+                class_field.get(label) if isinstance(class_field, dict) else class_field
+            )
+            explicit_period_name_field = (
+                class_name_field.get(label) if isinstance(class_name_field, dict) else class_name_field
+            )
+            auto_mapped = False
+            available_props: Optional[List[str]] = None
+
             if isinstance(src, str):
                 is_ee_asset = src.startswith(('users/', 'projects/'))
                 train_dict = SyncTrainData.LoadTrainData(
@@ -693,24 +958,107 @@ class SyncTrainData:
                     training_ee_path=src if is_ee_asset else None,
                     raise_on_error=True,
                 )
+                td_loaded = train_dict.get('training_data')
+                if isinstance(td_loaded, gpd.GeoDataFrame):
+                    available_props = list(td_loaded.columns)
+                    target_src = explicit_period_field or canonical_class_field
+                    if target_src and target_src in td_loaded.columns:
+                        src_field = target_src
+                    elif target_src and target_src not in td_loaded.columns:
+                        detected = detect_matching_class_field(
+                            td_loaded, landcover_df, use_class_ids=use_class_ids
+                        )
+                        if detected is None:
+                            raise ValueError(
+                                f"class_field '{target_src}' not found in training data for period '{label}'. "
+                                f"Available columns: {available_props}"
+                            )
+                        logger.warning(
+                            f"Period '{label}' is missing class_field '{target_src}'; "
+                            f"auto-mapped '{detected}' -> '{canonical_class_field or detected}'."
+                        )
+                        src_field = detected
+                        auto_mapped = True
+                    else:
+                        detected = detect_matching_class_field(
+                            td_loaded, landcover_df, use_class_ids=use_class_ids
+                        )
+                        src_field = detected or (
+                            'class_id' if 'class_id' in td_loaded.columns else 'kelas'
+                        )
+                    if canonical_class_field is None:
+                        canonical_class_field = src_field
+                    train_dict['training_data'] = normalize_class_properties(
+                        td_loaded,
+                        src_field=src_field,
+                        canonical_field=canonical_class_field,
+                        use_class_ids=use_class_ids,
+                        src_name_field=explicit_period_name_field,
+                        canonical_name_field=canonical_name_field,
+                        landcover_df=landcover_df,
+                        available_props=available_props,
+                    )
+                    train_dict['class_field'] = canonical_class_field
+                    resolved_src_field = src_field
+                else:
+                    resolved_src_field = explicit_period_field or canonical_class_field or 'kelas'
             elif isinstance(src, gpd.GeoDataFrame):
                 gdf_copy = src.copy()
                 if gdf_copy.crs is None:
                     gdf_copy = gdf_copy.set_crs('EPSG:4326')
                 elif str(gdf_copy.crs).upper() != 'EPSG:4326':
                     gdf_copy = gdf_copy.to_crs('EPSG:4326')
-                detected_field = class_field
-                if detected_field is None:
-                    if 'class_id' in gdf_copy.columns:
-                        detected_field = 'class_id'
-                    elif 'kelas' in gdf_copy.columns:
-                        detected_field = 'kelas'
+                available_props = list(gdf_copy.columns)
+
+                target_src = explicit_period_field or canonical_class_field
+                if target_src is not None:
+                    if target_src in gdf_copy.columns:
+                        src_field = target_src
                     else:
-                        detected_field = 'kelas'
+                        detected = detect_matching_class_field(
+                            gdf_copy, landcover_df, use_class_ids=use_class_ids
+                        )
+                        if detected is None:
+                            raise ValueError(
+                                f"class_field '{target_src}' not found in GeoDataFrame for period '{label}'. "
+                                f"Available columns: {available_props}"
+                            )
+                        logger.warning(
+                            f"Period '{label}' is missing class_field '{target_src}'; "
+                            f"auto-mapped '{detected}' -> '{canonical_class_field or detected}'."
+                        )
+                        src_field = detected
+                        auto_mapped = True
+                else:
+                    if 'class_id' in gdf_copy.columns:
+                        src_field = 'class_id'
+                    elif 'kelas' in gdf_copy.columns:
+                        src_field = 'kelas'
+                    else:
+                        detected = detect_matching_class_field(
+                            gdf_copy, landcover_df, use_class_ids=use_class_ids
+                        )
+                        src_field = detected or 'kelas'
+
+                if canonical_class_field is None:
+                    canonical_class_field = src_field
+
+                gdf_copy = normalize_class_properties(
+                    gdf_copy,
+                    src_field=src_field,
+                    canonical_field=canonical_class_field,
+                    use_class_ids=use_class_ids,
+                    src_name_field=explicit_period_name_field,
+                    canonical_name_field=canonical_name_field,
+                    landcover_df=landcover_df,
+                    available_props=available_props,
+                )
+                resolved_src_field = src_field
+
                 train_dict = {
                     'training_data': gdf_copy,
                     'landcover_df': landcover_df,
-                    'class_field': detected_field,
+                    'class_field': canonical_class_field,
                     'validation_results': {
                         'total_points': len(gdf_copy),
                         'valid_points': len(gdf_copy),
@@ -733,27 +1081,62 @@ class SyncTrainData:
                 warnings_list = []
                 if fc_size == 0:
                     logger.warning(f"EE FeatureCollection for period '{label}' has 0 features after AOI filter")
-                    resolved_field = class_field or 'class_id'
+                    resolved_src_field = explicit_period_field or canonical_class_field or 'class_id'
+                    if canonical_class_field is None:
+                        canonical_class_field = resolved_src_field
                     warnings_list.append('No training data found in AOI')
                 else:
                     props = list(fc.first().propertyNames().getInfo() or [])
-                    if class_field is not None:
-                        if class_field not in props:
-                            raise ValueError(
-                                f"class_field '{class_field}' not found in EE FeatureCollection for period '{label}'. "
-                                f"Available properties: {props}"
+                    available_props = props
+                    target_src = explicit_period_field or canonical_class_field
+                    if target_src is not None:
+                        if target_src in props:
+                            src_field = target_src
+                        else:
+                            detected = detect_matching_class_field(
+                                fc, landcover_df, use_class_ids=use_class_ids, available_props=props
                             )
-                        resolved_field = class_field
+                            if detected is None:
+                                raise ValueError(
+                                    f"class_field '{target_src}' not found in EE FeatureCollection for period '{label}'. "
+                                    f"Available properties: {props}"
+                                )
+                            logger.warning(
+                                f"Period '{label}' is missing class_field '{target_src}'; "
+                                f"auto-mapped '{detected}' -> '{canonical_class_field or detected}'."
+                            )
+                            src_field = detected
+                            auto_mapped = True
                     else:
-                        resolved_field = next(
+                        src_field = next(
                             (c for c in ('class_id', 'ID_Kelas', 'kelas', 'ID') if c in props),
-                            'class_id',
+                            None,
                         )
+                        if src_field is None:
+                            detected = detect_matching_class_field(
+                                fc, landcover_df, use_class_ids=use_class_ids, available_props=props
+                            )
+                            src_field = detected or 'class_id'
+
+                    if canonical_class_field is None:
+                        canonical_class_field = src_field
+
+                    fc = normalize_class_properties(
+                        fc,
+                        src_field=src_field,
+                        canonical_field=canonical_class_field,
+                        use_class_ids=use_class_ids,
+                        src_name_field=explicit_period_name_field,
+                        canonical_name_field=canonical_name_field,
+                        landcover_df=landcover_df,
+                        available_props=props,
+                    )
+                    resolved_src_field = src_field
 
                 train_dict = {
                     'training_data': fc,
                     'landcover_df': landcover_df,
-                    'class_field': resolved_field,
+                    'class_field': canonical_class_field,
                     'validation_results': {
                         'total_points': fc_size,
                         'valid_points': fc_size,
@@ -769,8 +1152,8 @@ class SyncTrainData:
                     f"Unsupported training source type for period '{label}': {type(src).__name__}"
                 )
 
-            if class_field is not None:
-                train_dict = SyncTrainData.SetClassField(train_dict, class_field)
+            if canonical_class_field is not None:
+                train_dict = SyncTrainData.SetClassField(train_dict, canonical_class_field)
 
             if aoi_geometry is not None:
                 train_dict['aoi_geometry'] = aoi_geometry
@@ -796,12 +1179,24 @@ class SyncTrainData:
 
             training_by_period[label] = train_dict
             validation_summary[label] = train_dict['validation_results']
+            field_mapping[label] = {
+                'source_class_field': resolved_src_field,
+                'canonical_class_field': canonical_class_field,
+                'auto_mapped': auto_mapped,
+            }
+
+        # Preserve chronological period_order keys in returned dicts
+        training_by_period = {p: training_by_period[p] for p in provided_periods}
+        validation_summary = {p: validation_summary[p] for p in provided_periods}
+        field_mapping = {p: field_mapping[p] for p in provided_periods}
 
         return {
             'mode': mode,
             'reference_period': reference_period,
             'period_order': period_order,
             'provided_periods': provided_periods,
+            'canonical_class_field': canonical_class_field,
+            'field_mapping': field_mapping,
             'training_by_period': training_by_period,
             'validation_summary': validation_summary,
         }

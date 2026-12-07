@@ -1,9 +1,9 @@
 """
-Revised Predictors Module for Luma Geospatial Engine
+Predictor Engineering
 
-This module provides backend services for calculating terrain metrics, spectral indices, and distance metrics
-to enhance land cover classification. This version is revised to follow the latest update in Luma-lite
-
+This module provides backend services for predictor/feature engineering in Luma-GE, including
+calculating terrain metrics, spectral indices, and distance metrics to enhance land cover classification. 
+Additionally, this modules also serves as entry point for Synthetic Aperture Radar (SAR) data retrieval and processing, supporting both Sentinel-1 and ALOS PALSAR datasets.
 """
 import ee
 import logging
@@ -2354,17 +2354,34 @@ class PredictorCalculation:
             main_roads_only_val = dist_opts.get("main_roads_only", True)
             precomputed_road_asset_val = dist_opts.get("precomputed_road_asset", None)
 
-            if "individual_predictors" in predictor_config:
-                ind_p = predictor_config["individual_predictors"]
-                want_all_dist = bool(predictor_config.get("distance", False) or ind_p.get("distance", False))
-                want_roads = want_all_dist or bool(ind_p.get("dist_roads", False))
-                want_coast = want_all_dist or bool(ind_p.get("dist_coast", False))
-                want_settlement = want_all_dist or bool(ind_p.get("dist_settlement", False))
-            else:
-                want_all_dist = bool(predictor_config.get("distance", False))
-                want_roads = want_all_dist
-                want_coast = want_all_dist
-                want_settlement = want_all_dist
+            dist_selected = {"dist_roads": False, "dist_coast": False, "dist_settlement": False}
+            _dist_aliases = {
+                "dist_roads": "dist_roads", "roads": "dist_roads", "road": "dist_roads",
+                "dist_coast": "dist_coast", "coast": "dist_coast", "coastline": "dist_coast",
+                "dist_settlement": "dist_settlement", "settlement": "dist_settlement", "settlements": "dist_settlement",
+            }
+            ind_p = predictor_config.get("individual_predictors") if "individual_predictors" in predictor_config else {}
+            ind_p = ind_p or {}
+            for raw_dist in (predictor_config.get("distance"), ind_p.get("distance")):
+                if raw_dist is True:
+                    for k in dist_selected:
+                        dist_selected[k] = True
+                elif isinstance(raw_dist, str):
+                    mapped = _dist_aliases.get(raw_dist.strip().lower())
+                    if mapped:
+                        dist_selected[mapped] = True
+                elif isinstance(raw_dist, (list, tuple, set)):
+                    for item in raw_dist:
+                        mapped = _dist_aliases.get(str(item).strip().lower())
+                        if mapped:
+                            dist_selected[mapped] = True
+            for k in ("dist_roads", "dist_coast", "dist_settlement"):
+                if k in ind_p:
+                    dist_selected[k] = bool(ind_p[k])
+
+            want_roads = dist_selected["dist_roads"]
+            want_coast = dist_selected["dist_coast"]
+            want_settlement = dist_selected["dist_settlement"]
 
             if want_roads or want_coast or want_settlement:
                 if progress_callback:

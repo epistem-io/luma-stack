@@ -145,12 +145,15 @@ class consistency_analysis:
         self,
         matrix: Any,
         class_ids: Sequence[int],
+        class_names: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Validate a transition consistency matrix (`from_id x to_id`) across ``class_ids``.
 
         Supports binary values (`0/1`, `bool`) and continuous weights (`0.0-1.0`).
         Values `> 0.0` mark allowed transitions; `0.0` (or `False`) marks impossible transitions.
+        Accepts integer class IDs or class names as row/column headers (resolved via
+        ``class_names`` or an inline label column such as ``From /To`` paired with ``ID``).
 
         Returns
         -------
@@ -175,20 +178,43 @@ class consistency_analysis:
         lookup: Dict[int, Dict[int, Any]] = {}
 
         if isinstance(parsed, pd.DataFrame):
-            # Map DataFrame row index labels -> int class IDs
+            # Build case-insensitive class name -> class ID lookup
+            name_to_id: Dict[str, int] = {}
+            if class_names is not None:
+                for cid, cname in extract_class_name_map(class_names).items():
+                    name_to_id[str(cname).strip().lower()] = int(cid)
+
+            # Map DataFrame row index labels -> int class IDs (numeric ID first, then name)
             row_map: Dict[int, Any] = {}
             for r_lbl in parsed.index:
                 try:
                     row_map[_parse_int_id(r_lbl)] = r_lbl
                 except ValueError:
-                    continue
-            # Map DataFrame column labels -> int class IDs
+                    mapped = name_to_id.get(str(r_lbl).strip().lower())
+                    if mapped is not None:
+                        row_map[mapped] = r_lbl
+
+            # Also infer name -> ID mapping from any inline label column (e.g. 'From /To', 'Kelas')
+            if row_map:
+                for c_lbl in parsed.columns:
+                    col_vals = parsed[c_lbl]
+                    if col_vals.dtype == object or pd.api.types.is_string_dtype(col_vals):
+                        for cid, r_lbl in row_map.items():
+                            val = parsed.loc[r_lbl, c_lbl]
+                            if pd.notna(val):
+                                key = str(val).strip().lower()
+                                if key and key not in name_to_id:
+                                    name_to_id[key] = cid
+
+            # Map DataFrame column labels -> int class IDs (numeric ID first, then name)
             col_map: Dict[int, Any] = {}
             for c_lbl in parsed.columns:
                 try:
                     col_map[_parse_int_id(c_lbl)] = c_lbl
                 except ValueError:
-                    continue
+                    mapped = name_to_id.get(str(c_lbl).strip().lower())
+                    if mapped is not None:
+                        col_map[mapped] = c_lbl
 
             for fid in sorted_ids:
                 if fid not in row_map:

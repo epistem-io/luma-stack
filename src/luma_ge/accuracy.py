@@ -7,7 +7,7 @@ classification maps using an independent reference data. Adapted from AcATaMa QG
 from scipy import stats
 import numpy as np
 import ee
-from typing import Dict, List, Tuple, Any, Optional, Sequence
+from typing import Dict, List, Tuple, Any, Optional, Sequence, Union
 import logging
 import time
 import io
@@ -691,19 +691,22 @@ class thematic_accuracy:
         self,
         maps_by_period: Dict[str, ee.Image],
         validation_by_period: Dict[str, Optional[ee.FeatureCollection]],
-        class_property: str = 'class_id',
+        class_property: Union[str, Dict[str, str]] = 'class_id',
         scale: int = 30,
         confidence: float = 0.95,
         required_periods: Optional[Sequence[str]] = None,
         period_order: Optional[Sequence[str]] = None,
+        landcover_df: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Run thematic accuracy assessment across multiple mapping periods.
 
         Enforces ``required_periods`` (e.g. ``['baseline']``) while treating any
         additional periods without validation data as optional (recorded in
-        ``'skipped_periods'``). Each assessed period returns the exact
-        ``(success, results_dict)`` tuple produced by ``run_accuracy_assessment()``.
+        ``'skipped_periods'``). ``class_property`` may be a single shared property
+        name or a per-period mapping ``{period_label: property_name}``. Each assessed
+        period returns the exact ``(success, results_dict)`` tuple produced by
+        ``run_accuracy_assessment()``.
         """
         if period_order is None:
             period_order = list(maps_by_period.keys())
@@ -721,6 +724,12 @@ class thematic_accuracy:
         assessed_periods: List[str] = []
         skipped_periods: List[str] = []
 
+        default_prop = (
+            next((v for v in class_property.values() if v), 'class_id')
+            if isinstance(class_property, dict)
+            else class_property
+        )
+
         for label in period_order:
             val_src = (validation_by_period or {}).get(label)
             if val_src is None:
@@ -730,17 +739,57 @@ class thematic_accuracy:
                 skipped_periods.append(label)
                 continue
 
+            period_prop = (
+                class_property.get(label, default_prop)
+                if isinstance(class_property, dict)
+                else class_property
+            )
+
             if isinstance(val_src, ee.FeatureCollection):
                 val_fc = val_src
+                if landcover_df is not None:
+                    try:
+                        props = list(val_fc.first().propertyNames().getInfo() or [])
+                        if props and period_prop not in props:
+                            from .sample_data import detect_matching_class_field
+                            detected = detect_matching_class_field(
+                                val_fc, landcover_df, use_class_ids=True, available_props=props
+                            )
+                            if detected:
+                                logger.warning(
+                                    f"Validation period '{label}' is missing class_property '{period_prop}'; "
+                                    f"auto-detected '{detected}'."
+                                )
+                                period_prop = detected
+                    except Exception:
+                        pass
             elif isinstance(val_src, gpd.GeoDataFrame) and hasattr(val_src, 'geometry'):
                 from .input_utils import EE_converter
-                cols = [c for c in (class_property, 'geometry') if c in val_src.columns]
-                sub_gdf = val_src[cols] if 'geometry' in cols and class_property in cols else val_src
+                if period_prop not in val_src.columns and landcover_df is not None:
+                    from .sample_data import detect_matching_class_field
+                    detected = detect_matching_class_field(val_src, landcover_df, use_class_ids=True)
+                    if detected:
+                        logger.warning(
+                            f"Validation period '{label}' is missing class_property '{period_prop}'; "
+                            f"auto-detected '{detected}'."
+                        )
+                        period_prop = detected
+                cols = [c for c in (period_prop, 'geometry') if c in val_src.columns]
+                sub_gdf = val_src[cols] if 'geometry' in cols and period_prop in cols else val_src
                 val_fc = EE_converter(verbose=False).convert_roi_gdf(sub_gdf)
             elif isinstance(val_src, str):
                 if val_src.lower().endswith(('.shp', '.geojson', '.gpkg', '.kml')):
                     from .input_utils import EE_converter
                     gdf = gpd.read_file(val_src)
+                    if period_prop not in gdf.columns and landcover_df is not None:
+                        from .sample_data import detect_matching_class_field
+                        detected = detect_matching_class_field(gdf, landcover_df, use_class_ids=True)
+                        if detected:
+                            logger.warning(
+                                f"Validation period '{label}' is missing class_property '{period_prop}'; "
+                                f"auto-detected '{detected}'."
+                            )
+                            period_prop = detected
                     val_fc = EE_converter(verbose=False).convert_roi_gdf(gdf)
                 else:
                     val_fc = ee.FeatureCollection(val_src)
@@ -750,7 +799,7 @@ class thematic_accuracy:
             success, res = self.run_accuracy_assessment(
                 lcmap=maps_by_period[label],
                 validation_data=val_fc,
-                class_property=class_property,
+                class_property=period_prop,
                 scale=scale,
                 confidence=confidence,
             )
