@@ -220,3 +220,123 @@ class TestMultitemporalSeparability:
         assert res["analyzed_periods"] == ["historical", "baseline"]
         assert res["skipped_periods"] == []
         assert mock_sq_cls.call_count == 2
+
+
+class TestMultitemporalFieldNormalization:
+    def test_explicit_dict_class_field_and_name_enrichment_on_gdf(self):
+        scheme = pd.DataFrame({
+            "ID": [1, 2],
+            "Land Cover Class": ["Hutan", "Sawah"],
+        })
+        hist_gdf = gpd.GeoDataFrame(
+            {"old_id": [1, 1, 2, 2], "geometry": [Point(124.9, -9.6)] * 4},
+            crs="EPSG:4326",
+        )
+        base_gdf = gpd.GeoDataFrame(
+            {
+                "ID_Kelas": [1, 1, 2, 2],
+                "KelasTupla": ["Hutan", "Hutan", "Sawah", "Sawah"],
+                "geometry": [Point(124.9, -9.6)] * 4,
+            },
+            crs="EPSG:4326",
+        )
+
+        res = SyncTrainData.LoadMultitemporalTrainData(
+            training_sources={"historical": hist_gdf, "baseline": base_gdf},
+            landcover_df=scheme,
+            period_order=["historical", "baseline"],
+            reference_period="baseline",
+            class_field={"historical": "old_id", "baseline": "ID_Kelas"},
+            class_name_field="KelasTupla",
+            use_class_ids=True,
+            min_samples=2,
+        )
+
+        assert res["mode"] == "batch"
+        assert res["canonical_class_field"] == "ID_Kelas"
+        assert res["field_mapping"]["historical"]["source_class_field"] == "old_id"
+        assert res["field_mapping"]["historical"]["canonical_class_field"] == "ID_Kelas"
+        assert res["field_mapping"]["historical"]["auto_mapped"] is False
+
+        norm_hist = res["training_by_period"]["historical"]["training_data"]
+        assert "ID_Kelas" in norm_hist.columns
+        assert "KelasTupla" in norm_hist.columns
+        assert set(norm_hist["KelasTupla"].tolist()) == {"Hutan", "Sawah"}
+
+    def test_auto_detect_fallback_ignores_objectid_and_maps_class_code(self):
+        scheme = pd.DataFrame({
+            "ID": [1, 2],
+            "Land Cover Class": ["Hutan", "Sawah"],
+        })
+        hist_gdf = gpd.GeoDataFrame(
+            {
+                "OBJECTID": [1, 2, 3, 4],
+                "class_code": [1, 1, 2, 2],
+                "geometry": [Point(124.9, -9.6)] * 4,
+            },
+            crs="EPSG:4326",
+        )
+        base_gdf = gpd.GeoDataFrame(
+            {"ID_Kelas": [1, 1, 2, 2], "geometry": [Point(124.9, -9.6)] * 4},
+            crs="EPSG:4326",
+        )
+
+        res = SyncTrainData.LoadMultitemporalTrainData(
+            training_sources={"historical": hist_gdf, "baseline": base_gdf},
+            landcover_df=scheme,
+            period_order=["historical", "baseline"],
+            reference_period="baseline",
+            class_field="ID_Kelas",
+            use_class_ids=True,
+            min_samples=2,
+        )
+
+        assert res["canonical_class_field"] == "ID_Kelas"
+        assert res["field_mapping"]["historical"]["source_class_field"] == "class_code"
+        assert res["field_mapping"]["historical"]["auto_mapped"] is True
+        norm_hist = res["training_by_period"]["historical"]["training_data"]
+        assert "ID_Kelas" in norm_hist.columns
+        assert len(norm_hist) == 4
+
+    def test_missing_class_field_without_matching_column_raises(self):
+        scheme = pd.DataFrame({"ID": [1, 2], "Land Cover Class": ["Hutan", "Sawah"]})
+        hist_gdf = gpd.GeoDataFrame(
+            {"unrelated": ["foo", "bar"], "geometry": [Point(124.9, -9.6)] * 2},
+            crs="EPSG:4326",
+        )
+        base_gdf = gpd.GeoDataFrame(
+            {"ID_Kelas": [1, 2], "geometry": [Point(124.9, -9.6)] * 2},
+            crs="EPSG:4326",
+        )
+
+        with pytest.raises(ValueError, match="not found"):
+            SyncTrainData.LoadMultitemporalTrainData(
+                training_sources={"historical": hist_gdf, "baseline": base_gdf},
+                landcover_df=scheme,
+                period_order=["historical", "baseline"],
+                reference_period="baseline",
+                class_field="ID_Kelas",
+                use_class_ids=True,
+            )
+
+    @patch("luma_ge.accuracy.ensure_ee_initialized")
+    def test_accuracy_run_multitemporal_assessment_supports_per_period_dict_property(self, mock_init):
+        from luma_ge.accuracy import thematic_accuracy
+
+        taa = thematic_accuracy()
+        taa.run_accuracy_assessment = MagicMock(
+            return_value=(True, {"overall_accuracy": 0.9, "kappa": 0.85})
+        )
+        maps = {"historical": MagicMock(), "baseline": MagicMock()}
+        vals = {"historical": MagicMock(), "baseline": MagicMock()}
+
+        res = taa.run_multitemporal_assessment(
+            maps_by_period=maps,
+            validation_by_period=vals,
+            class_property={"historical": "old_val_id", "baseline": "ID_Kelas"},
+            period_order=["historical", "baseline"],
+        )
+
+        assert res["assessed_periods"] == ["historical", "baseline"]
+        called_props = [c.kwargs["class_property"] for c in taa.run_accuracy_assessment.call_args_list]
+        assert called_props == ["old_val_id", "ID_Kelas"]

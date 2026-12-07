@@ -14,7 +14,7 @@ Luma Geospatial Engine (Luma-GE) is a Python package that serves as the geospati
 2.  **Module 2 (`classification_scheme.py`)**: Classification Scheme Definition
 3.  **Module 3 (`sample_data.py`)**: Sample Data Generation and Management
 4.  **Module 4 (`sample_data_quality.py`)**: Sample Data Quality Analysis
-5.  **Module 5 (`predictors.py`)**: Feature Engineering (predictor)
+5.  **Module 5 (`predictors.py`)**: Predictor Engineering
 6.  **Module 6 (`classification.py`)**: Model Training and Classification
 7.  **Module 7 (`accuracy.py`)**: Map Accuracy Assessment
 

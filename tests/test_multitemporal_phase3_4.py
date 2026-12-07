@@ -629,3 +629,23 @@ class TestPhase4ClassificationAndAccuracy:
         assert "dist_roads" in res["common_feature_bands"]
         assert "S1_VV" not in res["common_feature_bands"]
         assert "S1_VV" in res["skipped_indices"]
+
+    def test_distance_list_selection_computes_only_requested_layers(self):
+        from luma_ge.multitemporal import _extract_predictor_selections
+
+        sel_roads = _extract_predictor_selections({
+            "individual_predictors": {"distance": ["dist_roads"]}
+        })
+        assert sel_roads["dist_roads"] is True
+        assert sel_roads["dist_coast"] is False
+        assert sel_roads["dist_settlement"] is False
+
+        sel_all = _extract_predictor_selections({"distance": True})
+        assert sel_all["dist_roads"] is True
+        assert sel_all["dist_coast"] is True
+        assert sel_all["dist_settlement"] is True
+
+        sel_none = _extract_predictor_selections({"individual_predictors": {"distance": []}})
+        assert sel_none["dist_roads"] is False
+        assert sel_none["dist_coast"] is False
+        assert sel_none["dist_settlement"] is False
