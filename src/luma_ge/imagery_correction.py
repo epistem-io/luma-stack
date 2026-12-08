@@ -1031,6 +1031,15 @@ class PIF_Normalization:
 
     DEFAULT_OPTICAL_BANDS: List[str] = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
     SUPPORTED_METRICS = ('sid', 'sam', 'sed')
+    PIF_VALIDATION_ADVISORY: str = (
+        "Recommendation (Sujaswara et al., 2026): PIF-backdated historical validation "
+        "is most reliable for spectrally distinct, structurally stable classes (e.g., "
+        "mature forest, water, mangrove, established urban). Fast-cycling commodity "
+        "plantations (oil palm, acacia, eucalyptus) and rotational croplands may "
+        "undergo canopy change without crossing the spectral distance threshold; "
+        "treat PIF validation as an advisory check and optionally pass "
+        "stable_classes or exclude_classes to restrict evaluation."
+    )
 
     def __init__(self, log_level: int = logging.INFO) -> None:
         ensure_ee_initialized()
@@ -1249,3 +1258,237 @@ class PIF_Normalization:
                 'coefficients': ee.Dictionary(coeffs_server),
             }
         return result_img
+    #use implemented PIF normalization to backdate historical validation points
+    #should only be use as an advisory check for stable classes, not for fast-cycling plantations or rotational croplands
+    @staticmethod
+    def _to_validation_fc(reference_validation: Any, class_property: str) -> ee.FeatureCollection:
+        """Normalize point validation inputs (FeatureCollection, GeoDataFrame, or path) to an ee.FeatureCollection."""
+        if reference_validation is None:
+            raise ValueError("reference_validation must not be None.")
+        if isinstance(reference_validation, ee.FeatureCollection):
+            return reference_validation
+
+        import pandas as pd
+        if isinstance(reference_validation, pd.DataFrame):
+            if reference_validation.empty:
+                raise ValueError("reference_validation GeoDataFrame is empty.")
+            from .input_utils import EE_converter
+            cols = [c for c in (class_property, 'geometry') if c in reference_validation.columns]
+            sub_gdf = (
+                reference_validation[cols]
+                if 'geometry' in cols and class_property in cols
+                else reference_validation
+            )
+            return EE_converter(verbose=False).convert_roi_gdf(sub_gdf)
+
+        if isinstance(reference_validation, str):
+            low = reference_validation.lower()
+            if low.endswith(('.shp', '.geojson', '.gpkg', '.kml')):
+                import geopandas as gpd
+                from .input_utils import EE_converter
+                gdf = gpd.read_file(reference_validation)
+                if gdf.empty:
+                    raise ValueError(f"Validation file '{reference_validation}' contains no features.")
+                cols = [c for c in (class_property, 'geometry') if c in gdf.columns]
+                sub_gdf = gdf[cols] if 'geometry' in cols and class_property in cols else gdf
+                return EE_converter(verbose=False).convert_roi_gdf(sub_gdf)
+            return ee.FeatureCollection(reference_validation)
+
+        return reference_validation
+
+    @staticmethod
+    def _build_retention_summary(
+        original_hist: Dict[str, Any],
+        candidate_hist: Dict[str, Any],
+        retained_hist: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Compute per-class and overall PIF validation retention counts and rates."""
+        def _parse_hist(raw: Optional[Dict[str, Any]]) -> Dict[int, int]:
+            parsed: Dict[int, int] = {}
+            for k, v in (raw or {}).items():
+                try:
+                    cid = int(float(str(k)))
+                except (TypeError, ValueError):
+                    continue
+                parsed[cid] = int(round(float(v or 0)))
+            return parsed
+
+        orig = _parse_hist(original_hist)
+        cand = _parse_hist(candidate_hist)
+        ret = _parse_hist(retained_hist)
+
+        all_ids = sorted(set(orig.keys()) | set(cand.keys()) | set(ret.keys()))
+        per_class: Dict[int, Dict[str, Any]] = {}
+        for cid in all_ids:
+            o_cnt = orig.get(cid, 0)
+            c_cnt = cand.get(cid, 0)
+            r_cnt = ret.get(cid, 0)
+            rate = (r_cnt / float(c_cnt)) if c_cnt > 0 else 0.0
+            per_class[cid] = {
+                'original': o_cnt,
+                'candidate': c_cnt,
+                'retained': r_cnt,
+                'retention_rate': round(rate, 4),
+            }
+
+        total_orig = sum(orig.values())
+        total_cand = sum(cand.values())
+        total_ret = sum(ret.values())
+        overall_rate = (total_ret / float(total_cand)) if total_cand > 0 else 0.0
+
+        return {
+            'per_class': per_class,
+            'total_original': total_orig,
+            'total_candidate': total_cand,
+            'total_retained': total_ret,
+            'overall_retention_rate': round(overall_rate, 4),
+        }
+
+    def backdate_validation_samples(
+        self,
+        reference_validation: Any,
+        reference_image: ee.Image,
+        target_image: ee.Image,
+        region: Any,
+        class_property: str = 'class_id',
+        bands: Optional[Sequence[str]] = None,
+        metric: str = 'sid',
+        pif_percentile: float = 10.0,
+        scale: int = 30,
+        max_pixels: float = 1e9,
+        tile_scale: int = 4,
+        exclude_classes: Optional[Sequence[int]] = None,
+        stable_classes: Optional[Sequence[int]] = None,
+        compute_summary: bool = True,
+        verbose: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Backdate point-based ``reference_validation`` samples to a historical
+        ``target_image`` by retaining only points inside the Pseudo-Invariant
+        Feature (PIF) mask (Sujaswara et al., 2026).
+
+        This is an **advisory** historical validation helper: PIF matching is
+        most reliable for structurally stable classes (mature forest, water,
+        mangrove, established urban) and less reliable for fast-cycling
+        plantations and rotational croplands. No classes are excluded by default
+        unless ``stable_classes`` or ``exclude_classes`` is supplied.
+
+        Parameters
+        ----------
+        reference_validation : ee.FeatureCollection, GeoDataFrame, or str
+            Modern/reference validation points containing ``class_property``.
+        reference_image : ee.Image
+            Baseline/reference optical composite.
+        target_image : ee.Image
+            Historical/target optical composite.
+        region : ee.Geometry or ee.FeatureCollection
+            Area of interest used to compute the PIF spectral distance threshold.
+        class_property : str, default='class_id'
+            Property name holding integer ground-truth class IDs.
+        bands : sequence of str, optional
+            Common optical bands for spectral distance (defaults to
+            ``DEFAULT_OPTICAL_BANDS``).
+        metric : {'sid', 'sam', 'sed'}, default='sid'
+            Spectral distance metric for ``compute_pif_mask``.
+        pif_percentile : float, default=10.0
+            Lower percentile (0–100) of spectral distance kept as PIF pixels.
+        exclude_classes : sequence of int, optional
+            Optional class IDs to exclude before PIF backdating (e.g., fast-cycling
+            plantations/croplands). Mutually exclusive with ``stable_classes``.
+        stable_classes : sequence of int, optional
+            Optional allowlist of structurally stable class IDs to retain.
+            Mutually exclusive with ``exclude_classes``.
+        compute_summary : bool, default=True
+            If True, fetches original vs. PIF-retained per-class counts in a
+            single ``ee.Dictionary(...).getInfo()`` RPC.
+
+        Returns
+        -------
+        dict
+            ``{'validation_data', 'pif_mask', 'distance_image', 'retention_summary',
+            'advisory', 'metric', 'pif_percentile', 'stable_classes', 'exclude_classes'}``.
+        """
+        metric_key = self._validate_params(metric, pif_percentile, (0.5, 2.0))
+        if stable_classes is not None and exclude_classes is not None:
+            raise ValueError(
+                "Pass either stable_classes or exclude_classes, not both."
+            )
+
+        source_fc = self._to_validation_fc(reference_validation, class_property=class_property)
+
+        stable_list = [int(c) for c in stable_classes] if stable_classes is not None else None
+        exclude_list = [int(c) for c in exclude_classes] if exclude_classes is not None else None
+
+        if stable_list is not None:
+            candidate_fc = source_fc.filter(ee.Filter.inList(class_property, stable_list))
+        elif exclude_list is not None:
+            candidate_fc = source_fc.filter(ee.Filter.inList(class_property, exclude_list).Not())
+        else:
+            candidate_fc = source_fc
+
+        pif_mask, distance_img = self.compute_pif_mask(
+            source_image=target_image,
+            reference_image=reference_image,
+            region=region,
+            bands=bands,
+            metric=metric_key,
+            pif_percentile=pif_percentile,
+            scale=scale,
+            max_pixels=max_pixels,
+            tile_scale=tile_scale,
+        )
+
+        pif_eval_img = (
+            pif_mask.unmask(0)
+            .toInt()
+            .rename('_is_pif')
+            .addBands(distance_img.rename('_pif_dist'))
+        )
+        sampled_fc = pif_eval_img.sampleRegions(
+            collection=candidate_fc,
+            properties=[class_property],
+            scale=scale,
+            tileScale=tile_scale,
+            geometries=True,
+        )
+        backdated_fc = sampled_fc.filter(ee.Filter.eq('_is_pif', 1))
+
+        retention_summary: Optional[Dict[str, Any]] = None
+        if compute_summary:
+            raw_summary = ee.Dictionary({
+                'original_hist': source_fc.aggregate_histogram(class_property),
+                'candidate_hist': candidate_fc.aggregate_histogram(class_property),
+                'retained_hist': backdated_fc.aggregate_histogram(class_property),
+            }).getInfo() or {}
+            retention_summary = self._build_retention_summary(
+                original_hist=raw_summary.get('original_hist') or {},
+                candidate_hist=raw_summary.get('candidate_hist') or {},
+                retained_hist=raw_summary.get('retained_hist') or {},
+            )
+            if verbose:
+                self.logger.info(
+                    "PIF validation backdating (metric=%s, p=%.1f%%): retained %d / %d candidate points (%.1f%%).",
+                    metric_key,
+                    float(pif_percentile),
+                    retention_summary['total_retained'],
+                    retention_summary['total_candidate'],
+                    retention_summary['overall_retention_rate'] * 100.0,
+                )
+                if retention_summary['total_retained'] == 0:
+                    self.logger.warning(
+                        "PIF validation backdating retained 0 points at pif_percentile=%.1f%%.",
+                        float(pif_percentile),
+                    )
+                self.logger.info(self.PIF_VALIDATION_ADVISORY)
+
+        return {
+            'validation_data': backdated_fc,
+            'pif_mask': pif_mask,
+            'distance_image': distance_img,
+            'retention_summary': retention_summary,
+            'advisory': self.PIF_VALIDATION_ADVISORY,
+            'metric': metric_key,
+            'pif_percentile': float(pif_percentile),
+            'stable_classes': stable_list,
+            'exclude_classes': exclude_list,
+        }

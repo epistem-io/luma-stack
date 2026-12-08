@@ -224,3 +224,5 @@ tests/test_rfe_local.py
 tests/test_sample_quality_nonparametric.py
 tests/test_sensor_predictors.py
 /plans
+/outputs
+/scripts

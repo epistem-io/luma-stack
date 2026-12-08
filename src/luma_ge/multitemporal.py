@@ -13,6 +13,7 @@ import ee
 from .ee_config import ensure_ee_initialized
 from .predictor import (RFE_CV, SpectralCalculator, distance_calculator, predictor_catalog, terrain_calculator)
 from .sar import get_sar_data
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -1306,25 +1307,127 @@ class MultitemporalAnalysis:
         scale: Optional[int] = None,
         confidence: float = 0.95,
         required_periods: Optional[Sequence[str]] = None,
+        pif_backdate: bool = False,
+        pif_metric: Optional[str] = None,
+        pif_percentile: Optional[float] = None,
+        pif_exclude_classes: Optional[Sequence[int]] = None,
+        pif_stable_classes: Optional[Sequence[int]] = None,
+        pif_compute_summary: bool = True,
     ) -> Dict[str, Any]:
-        """Run multitemporal thematic accuracy assessment (`Module 7`)."""
+        """
+        Run multitemporal thematic accuracy assessment (`Module 7`).
+
+        When ``pif_backdate=True``, any target period lacking validation data
+        receives advisory backdated validation points generated from
+        ``validation_by_period[reference_period]`` via
+        ``PIF_Normalization.backdate_validation_samples()`` 
+        Explicit validation datasets already provided for historical periods are
+        never overwritten.
+        """
         if self.classification_result is None:
             raise RuntimeError("Call run_classification() before assess_accuracy().")
 
         from .accuracy import thematic_accuracy
+        #implement backdate validation data filtering as implemented in Sujaswara et al., 2026 (https://doi.org/10.1016/j.rsase.2026.102137)
+        #Enabling the user to use current validation data for the reference period to backdate validation data for historical periods that lack validation data
+        effective_validation: Dict[str, Any] = dict(validation_by_period or {})
+        effective_class_prop: Union[str, Dict[str, str]] = (
+            dict(class_property) if isinstance(class_property, dict) else class_property
+        )
+        pif_backdate_results: Dict[str, Dict[str, Any]] = {}
+
+        if pif_backdate:
+            if self.composites_result is None:
+                raise RuntimeError(
+                    "Call acquire_imagery() before assess_accuracy(pif_backdate=True)."
+                )
+            ref_val = effective_validation.get(self.reference_period)
+            if ref_val is None:
+                raise ValueError(
+                    f"PIF historical validation backdating requires validation data for "
+                    f"reference_period '{self.reference_period}'."
+                )
+
+            from .imagery_correction import PIF_Normalization
+
+            opt_composites = (
+                self.composites_result.get('optical_composites')
+                or self.composites_result.get('composites')
+                or {}
+            )
+            ref_img = opt_composites.get(self.reference_period)
+            if ref_img is None:
+                raise RuntimeError(
+                    f"Reference composite for '{self.reference_period}' not found in composites_result."
+                )
+
+            ref_prop = (
+                effective_class_prop.get(self.reference_period)
+                or next((v for v in effective_class_prop.values() if v), 'class_id')
+                if isinstance(effective_class_prop, dict)
+                else effective_class_prop
+            )
+            pif_bands = (
+                None
+                if 'optical_composites' in self.composites_result
+                else self.composites_result.get('common_bands')
+            )
+            eff_metric = pif_metric if pif_metric is not None else self.pif_metric
+            eff_percentile = (
+                float(pif_percentile) if pif_percentile is not None else float(self.pif_percentile)
+            )
+            eff_scale = scale or self.scale
+
+            
+            #implement pseudo invariant feature (PIF) normalization 
+            pif_norm = PIF_Normalization()
+            for label in self.period_order:
+                if label == self.reference_period:
+                    continue
+                existing = effective_validation.get(label)
+                if existing is not None and not (isinstance(existing, pd.DataFrame) and existing.empty):
+                    continue
+                target_img = opt_composites.get(label)
+                if target_img is None:
+                    logger.warning(
+                        "Skipping PIF validation backdating for period '%s': optical composite not found.",
+                        label,
+                    )
+                    continue
+                #core function
+                bd_res = pif_norm.backdate_validation_samples(
+                    reference_validation=ref_val,
+                    reference_image=ref_img,
+                    target_image=target_img,
+                    region=self.aoi,
+                    class_property=ref_prop,
+                    bands=pif_bands,
+                    metric=eff_metric,
+                    pif_percentile=eff_percentile,
+                    scale=eff_scale,
+                    exclude_classes=pif_exclude_classes,
+                    stable_classes=pif_stable_classes,
+                    compute_summary=pif_compute_summary,
+                )
+                effective_validation[label] = bd_res['validation_data']
+                if isinstance(effective_class_prop, dict):
+                    effective_class_prop[label] = ref_prop
+                pif_backdate_results[label] = bd_res
 
         req = [self.reference_period] if required_periods is None else list(required_periods)
         taa = thematic_accuracy()
         self.accuracy_result = taa.run_multitemporal_assessment(
             maps_by_period=self.classification_result['maps'],
-            validation_by_period=validation_by_period,
-            class_property=class_property,
+            validation_by_period=effective_validation,
+            class_property=effective_class_prop,
             scale=scale or self.scale,
             confidence=confidence,
             required_periods=req,
             period_order=self.period_order,
             landcover_df=self.landcover_df,
         )
+        if pif_backdate:
+            self.accuracy_result['pif_backdate'] = pif_backdate_results
         return self.accuracy_result
     
     #executor for full pipeline
@@ -1356,6 +1459,9 @@ class MultitemporalAnalysis:
         spatial_smoothing: bool = False,
         smoothing_radius: int = 1,
         smoothing_sigma: float = 1.0,
+        pif_backdate: bool = False,
+        pif_exclude_classes: Optional[Sequence[int]] = None,
+        pif_stable_classes: Optional[Sequence[int]] = None,
         verbose: bool = True,
     ) -> Dict[str, Any]:
         """Execute the full multitemporal LULC mapping pipeline end-to-end."""
@@ -1419,6 +1525,9 @@ class MultitemporalAnalysis:
                 validation_by_period=validation_by_period,
                 class_property=class_field,
                 required_periods=required_periods,
+                pif_backdate=pif_backdate,
+                pif_exclude_classes=pif_exclude_classes,
+                pif_stable_classes=pif_stable_classes,
             )
 
         return {
