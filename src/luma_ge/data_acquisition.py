@@ -2030,7 +2030,6 @@ class final_Image:
                               return_image_only: bool = False):
         """
         Create a temporal composite from image collection using specified reducer.
-        Output is always clipped to the AOI.
         
         Parameters
         ----------
@@ -2076,9 +2075,7 @@ class final_Image:
         >>> s2_col, _ = Reflectance_Data().get_s2_optical_data(aoi, 2022, 2023)
         >>> sharpened = image_processor.get_temporal_composite(s2_col, aoi, sharpen=True)
         >>> # With coverage calculation
-        >>> result = image_processor.get_temporal_composite(
-        ...     collection, aoi, reducer='median', calculate_coverage=True
-        ... )
+        >>> result = image_processor.get_temporal_composite(collection, aoi, reducer='median', calculate_coverage=True)
         >>> composite = result['image']
         >>> coverage = result['coverage']
         """
@@ -2156,7 +2153,7 @@ class final_Image:
             end_date_str = end_date.getInfo()
             self.logger.info(f"Composite created from {start_date_str} to {end_date_str}")
 
-        # --- Optional HPF sharpening (Sentinel-2 only) ---
+        #HPF Sharpening for Sentinel-2 
         if sharpen:
             s2_bands = ['RED_EDGE1', 'RED_EDGE2', 'RED_EDGE3', 'RED_EDGE4', 'SWIR1', 'SWIR2']
             band_names = composite.bandNames().getInfo()
@@ -2379,7 +2376,7 @@ class final_Image:
         sensor_by_period = {}
         bands_by_period = {}
 
-        # Detect whether any non-MSS or reflectance-scaled sensor is in the mix
+        #Detect whether any non-MSS or reflectance-scaled sensor is in the mix
         for label in period_order:
             entry = period_entries[label]
             if isinstance(entry, dict) and 'collection' in entry:
@@ -2387,9 +2384,7 @@ class final_Image:
             else:
                 sensor_by_period[label] = None
 
-        has_non_mss = any(
-            s not in ('L1_RAW', 'L2_RAW', 'L3_RAW') for s in sensor_by_period.values() if s is not None
-        )
+        has_non_mss = any(s not in ('L1_RAW', 'L2_RAW', 'L3_RAW') for s in sensor_by_period.values() if s is not None)
         has_reflectance_sensor = any(
             s in ('L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR', 'S2_TOA')
             for s in sensor_by_period.values() if s is not None
@@ -2545,9 +2540,10 @@ class final_Image:
         dem=None,
         lt_params=None,
         lt_image=None,
+        segmentation_mode: str = 'ftv',
         verbose: bool = True,
     ) -> dict:
-        """Thin Module 1 entry point delegating to ``LandTrendrCompositor``."""
+        """Thin Module 1 entry point delegating to ``LandTrendr_fit``."""
         from .temporal_segmentation import LandTrendr_fit
         compositor = LandTrendr_fit(log_level=self.logger.level)
         return compositor.generate_multitemporal_composites(
@@ -2564,6 +2560,7 @@ class final_Image:
             dem=dem,
             lt_params=lt_params,
             lt_image=lt_image,
+            segmentation_mode=segmentation_mode,
             verbose=verbose,
         )
 #Class helper for managing visualization parameters and band combinations originally
@@ -2650,11 +2647,7 @@ class Vis_Params:
         return cls.BAND_COMBINATIONS[combination_name].copy()
     #static method since it does not interact with class level variables and is a utility function for building custom visualization parameters
     @staticmethod
-    def build_custom_vis_params(
-        bands: list,
-        min_val: float = 0.0,
-        max_val: float = 0.4,
-        gamma=1.0
+    def build_custom_vis_params(bands: list, min_val: float = 0.0, max_val: float = 0.4, gamma=1.0
     ) -> dict:
         """Build a visualization parameter dict for a custom band selection.
 

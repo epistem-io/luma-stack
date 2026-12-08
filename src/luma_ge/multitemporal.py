@@ -2,8 +2,8 @@
 Multitemporal Analysis Module
 
 Provides:
-- Lightweight orchestration (`PeriodConfig`, `MultitemporalAnalysis`) across N >= 2
-  mapping periods for Batch and Model Transfer workflows.
+- Lightweight orchestration across N >= 2 mapping periods for Batch and Model Transfer workflows in Luma-GE multitemporal analysis framework.
+- Each modules (1-7) contain the core function that this code use
 """
 
 from dataclasses import dataclass
@@ -17,8 +17,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-# Mapping from spyndex short band codes to luma_ge standardized band names
-_SPYNDEX_TO_LUMA_BAND = {
+#Mapping from Awesome Spectral Index short band codes to luma_ge standardized band names
+band_name_standarize= {
     'N': 'NIR',
     'R': 'RED',
     'G': 'GREEN',
@@ -32,7 +32,7 @@ _SPYNDEX_TO_LUMA_BAND = {
     'T': 'THERMAL',
 }
 
-_LUMA_TO_SPYNDEX_BAND = {v: k for k, v in _SPYNDEX_TO_LUMA_BAND.items()}
+band_name_standarize = {v: k for k, v in band_name_standarize.items()}
 
 #multitemporal predictor availability check
 def filter_compatible_indices(
@@ -65,12 +65,12 @@ def filter_compatible_indices(
 
         idx_info = calc.spyndex_indices[idx_name]
         req_codes = getattr(idx_info, 'bands', []) or []
-        req_luma_bands = [_SPYNDEX_TO_LUMA_BAND.get(code, code) for code in req_codes]
+        req_luma_bands = [band_name_standarize.get(code, code) for code in req_codes]
 
         # Only check optical/thermal band codes present in our mapping; constants are in base_params
         missing = [
             b for b in req_luma_bands
-            if b in _LUMA_TO_SPYNDEX_BAND and b not in avail_set
+            if b in band_name_standarize and b not in avail_set
         ]
         if missing:
             logger.warning(
@@ -121,7 +121,7 @@ def compute_single_image_indices(
 
     params: Dict[str, Any] = {}
     avail_set = set(available_bands)
-    for luma_band, spy_code in _LUMA_TO_SPYNDEX_BAND.items():
+    for luma_band, spy_code in band_name_standarize.items():
         if luma_band in avail_set:
             params[spy_code] = image.select(luma_band)
 
@@ -240,11 +240,8 @@ def _extract_predictor_selections(predictor_config: Dict[str, Any]) -> Dict[str,
         'palsar_options': predictor_config.get('palsar_options') or {},
     }
 
-
-def compute_multitemporal_predictors(
-    composites_by_period: Dict[str, Any],
-    aoi,
-    predictor_config: Dict[str, Any],
+#function to compute multitemporal predictors
+def compute_multitemporal_predictors(composites_by_period: Dict[str, Any], aoi, predictor_config: Dict[str, Any],
     collections_by_period: Optional[Dict[str, Any]] = None,
     common_bands: Optional[Sequence[str]] = None,
     histogram_matched: bool = False,
@@ -256,25 +253,14 @@ def compute_multitemporal_predictors(
     """
     Compute predictor stacks across **all** mapping periods for both Batch and
     Model Transfer workflows.
-
-    Key guarantees:
     1. Predictors are always computed for every period (never skipped for target
        periods in Model Transfer mode).
     2. Static terrain layers (`elevation`, `slope`, `aspect`) are computed once
        for ``aoi`` and shared across all periods.
-    3. When ``histogram_matched=True``, ``radiometric_matching in ('cdf', 'pif')``,
-       ``collections_by_period is None``, or a period's raw collection is unscaled
-       Sentinel-2 DN (``S2_SR``/``S2`` whose composite was scaled to ``[0, 1]``),
-       spectral indices are computed directly from each period's harmonized
-       composite ``ee.Image`` so indices never bypass PIF/CDF matching or mix
-       ``0–10000`` DN with ``0–1`` Surface Reflectance.
-    4. In ``'model_transfer'`` mode (or when ``common_bands`` is supplied),
-       optical bands and spectral indices are aligned to ``common_bands`` so
-       ``inputProperties`` match 100% across periods.
     """
-    ensure_ee_initialized()
 
     # Unwrap output of final_Image.get_multitemporal_composites() if passed directly
+    is_segment_features = False
     if isinstance(composites_by_period, dict) and isinstance(
         composites_by_period.get('composites'), dict
     ):
@@ -286,6 +272,13 @@ def compute_multitemporal_predictors(
             histogram_matched = bool(composites_by_period.get('histogram_matched', False))
         if radiometric_matching is None:
             radiometric_matching = composites_by_period.get('radiometric_matching')
+        is_segment_features = bool(
+            composites_by_period.get('is_segment_features', False)
+            or (
+                isinstance(composites_by_period.get('temporal_segmentation'), dict)
+                and composites_by_period['temporal_segmentation'].get('segmentation_mode') == 'segment'
+            )
+        )
         composites = composites_by_period['composites']
     else:
         composites = composites_by_period
@@ -386,6 +379,28 @@ def compute_multitemporal_predictors(
 
     requested_indices = selections['spectral_indices']
     index_coefficients = selections['index_coefficients']
+    skipped_indices: List[str] = []
+    #active segment, use segment band from temporal segmentation
+    #currently only support Landtrendr 
+    if is_segment_features:
+        if requested_indices:
+            logger.warning(
+                "LandTrendr Active-Segment Mode uses strictly segment-constant predictors; "
+                "skipping dynamic snapshot spectral_indices %s to preserve temporal consistency.",
+                requested_indices,
+            )
+            skipped_indices.extend(requested_indices)
+            requested_indices = []
+        dynamic_sar = list(selections['s1_bands']) + list(selections['palsar_bands'])
+        if dynamic_sar:
+            logger.warning(
+                "LandTrendr Active-Segment Mode uses strictly segment-constant + static predictors; "
+                "skipping per-period SAR bands %s to preserve temporal consistency.",
+                dynamic_sar,
+            )
+            skipped_indices.extend(b for b in dynamic_sar if b not in skipped_indices)
+            selections['s1_bands'] = []
+            selections['palsar_bands'] = []
 
     #Always determine common optical bands across all periods so both Batch and
     #Model Transfer modes share the exact same predictor set
@@ -399,12 +414,12 @@ def compute_multitemporal_predictors(
         common_bands = [b for b in band_sets[0] if b in intersect]
 
     compatible_indices: List[str] = []
-    skipped_indices: List[str] = []
     if requested_indices:
         if common_bands is not None:
-            compatible_indices, skipped_indices = filter_compatible_indices(
+            compatible_indices, compat_skipped = filter_compatible_indices(
                 requested_indices, common_bands, spectral_calc=spectral_calc
             )
+            skipped_indices.extend(s for s in compat_skipped if s not in skipped_indices)
         else:
             compatible_indices = list(requested_indices)
 
@@ -603,7 +618,6 @@ class PeriodConfig:
             'cs_threshold': self.cs_threshold,
         }
 
-
 def normalize_period_configs(
     periods: Union[Dict[str, Union[PeriodConfig, Dict[str, Any]]], Sequence[Union[PeriodConfig, Dict[str, Any]]]]
 ) -> Tuple[List[PeriodConfig], List[str]]:
@@ -683,6 +697,7 @@ class MultitemporalAnalysis:
         max_buckets: int = 256,
         temporal_segmentation: bool = False,
         segmentation_method: str = 'landtrendr',
+        segmentation_mode: str = 'ftv',
         segmentation_driver_index: str = 'NBR',
         segmentation_params: Optional[Dict[str, Any]] = None,
         min_segmentation_years: int = 6,
@@ -715,6 +730,12 @@ class MultitemporalAnalysis:
         self.max_buckets = max_buckets
         self.temporal_segmentation = bool(temporal_segmentation)
         self.segmentation_method = str(segmentation_method).strip().lower()
+        seg_mode_norm = str(segmentation_mode).strip().lower()
+        if seg_mode_norm not in ('ftv', 'segment'):
+            raise ValueError(
+                f"Unsupported segmentation_mode '{segmentation_mode}'. Supported: ['ftv', 'segment']"
+            )
+        self.segmentation_mode = seg_mode_norm
         self.segmentation_driver_index = str(segmentation_driver_index).strip().upper()
         self.segmentation_params = dict(segmentation_params) if segmentation_params else None
         self.min_segmentation_years = int(min_segmentation_years)
@@ -796,6 +817,7 @@ class MultitemporalAnalysis:
                 dem=self.dem,
                 lt_params=self.segmentation_params,
                 lt_image=lt_image,
+                segmentation_mode=self.segmentation_mode,
                 verbose=verbose,
             )
             #Populate period metadata so downstream SAR predictors inherit dates cleanly
@@ -857,6 +879,39 @@ class MultitemporalAnalysis:
             'period_order': self.period_order,
             'common_bands': self.composites_result.get('common_bands'),
         }
+    def get_landtrendr_break_mask(
+        self,
+        past_period: str,
+        future_period: str,
+        min_mag_threshold: float = 0.10,
+    ) -> ee.Image:
+        """
+        Derive a binary LandTrendr ``has_break`` mask between ``past_period`` and
+        ``future_period`` for breakpoint-gated HMM consistency analysis.
+
+        Requires ``acquire_imagery()`` to have been run with ``temporal_segmentation=True``.
+        """
+        if self.composites_result is None or 'temporal_segmentation' not in self.composites_result:
+            raise RuntimeError(
+                "Call acquire_imagery() with temporal_segmentation=True before get_landtrendr_break_mask()."
+            )
+        ts_meta = self.composites_result['temporal_segmentation']
+        target_years = ts_meta.get('target_year_by_period') or {}
+        if past_period not in target_years or future_period not in target_years:
+            raise ValueError(
+                f"Periods ({past_period!r}, {future_period!r}) not found in "
+                f"target_year_by_period={list(target_years.keys())}."
+            )
+        from .temporal_segmentation import LandTrendr_fit
+        return LandTrendr_fit.extract_break_mask(
+            lt_result=ts_meta['lt_result'],
+            year_past=target_years[past_period],
+            year_future=target_years[future_period],
+            years=ts_meta['years'],
+            min_mag_threshold=min_mag_threshold,
+            aoi=self.aoi,
+        )
+
     #temporal segementation visualization 
     def plot_landtrendr_trajectory(
         self,

@@ -28,8 +28,22 @@ logger = logging.getLogger(__name__)
 #Supported 30m harmonized sensors for LandTrendr FTV temporal segmentation
 #define all supported sensors as a frozenset for fast membership testing
 SUPPORTED_LT_SENSORS = frozenset({'L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR'})
+
 #optical bands (30m) present across Landsat 4-9 SR
 LT_OPTICAL_BANDS: List[str] = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
+
+#Sensor-agnostic normalized indices for Active-Segment Mode 
+SEGMENT_INDICES: List[str] = ['NBR', 'NDVI', 'NDMI', 'MNDWI']
+
+#Supported LandTrendr output modes: 'ftv' (synthetic snapshots) or 'segment' (active-segment features)
+SEGMENT_MODES = frozenset({'ftv', 'segment'})
+
+#Ordered 30-band output list for Active-Segment Mode 
+SEGMENT_FEATURE_BANDS: List[str] = (
+    [f"{idx}_{suffix}" for idx in SEGMENT_INDICES for suffix in ('start', 'end', 'mag', 'rate')]
+    + [f"{b}_{suffix}" for b in LT_OPTICAL_BANDS for suffix in ('start', 'end')]
+    + ['seg_dur', 'seg_dsnr']
+)
 #Driver indices supported for LandTrendr breakpoint detection (inverted so disturbance > 0)
 DRIVER_INDEX_CHOICES = frozenset({'NBR', 'NDVI', 'NDMI'})
 #default parameter
@@ -109,13 +123,35 @@ def _compute_inverted_driver_band(image: ee.Image, driver_index: str = 'NBR') ->
 
     return idx_img.multiply(-1.0).toFloat().rename('lt_driver')
 
+
+def _compute_segment_index_bands(
+    image: ee.Image,
+    indices: Sequence[str] = SEGMENT_INDICES,
+) -> ee.Image:
+    """
+    Compute sensor-agnostic normalized spectral indices (``NBR``, ``NDVI``,
+    ``NDMI``, ``MNDWI``) on a harmonized 6-band annual composite for LandTrendr
+    FTV fitting in Active-Segment Mode (Option A).
+    """
+    band_pairs: Dict[str, List[str]] = {
+        'NBR': ['NIR', 'SWIR2'],
+        'NDVI': ['NIR', 'RED'],
+        'NDMI': ['NIR', 'SWIR1'],
+        'MNDWI': ['GREEN', 'SWIR1'],
+    }
+    imgs: List[ee.Image] = []
+    for raw_idx in indices:
+        key = str(raw_idx).strip().upper()
+        if key not in band_pairs:
+            raise ValueError(
+                f"Unsupported segment index '{raw_idx}'. Supported: {list(band_pairs.keys())}"
+            )
+        imgs.append(image.normalizedDifference(band_pairs[key]).toFloat().rename(key))
+    return ee.Image.cat(imgs).toFloat()
+
 #core class for LandTrendr
 class LandTrendr_fit:
     """
-    Opt-in Module 1 temporal segmentation compositor powered by Google Earth
-    Engine's native ``ee.Algorithms.TemporalSegmentation.LandTrendr`` in
-    Fitted-To-Vertex (``FTV``) mode.
-
     Builds a continuous annual harmonized 30m median composite stack across
     ``[stack_start_year .. stack_end_year]`` (auto-padded to ``>= min_years``),
     fits shared piecewise-linear temporal breakpoints across all 6 optical bands
@@ -256,13 +292,7 @@ class LandTrendr_fit:
     # ------------------------------------------------------------------
     # 2. Harmonized Annual Median Stack Builder (delegates to data_acquisition)
     # ------------------------------------------------------------------
-    def _build_single_year_composite(
-        self,
-        rd: Any,
-        fi: Any,
-        aoi: Any,
-        geometry: ee.Geometry,
-        year: int,
+    def _build_single_year_composite(self, rd: Any, fi: Any, aoi: Any, geometry: ee.Geometry, year: int,
         sensor_mode: str,
         seasonal_window: Tuple[str, str],
         cloud_cover: float,
@@ -345,12 +375,15 @@ class LandTrendr_fit:
         apply_topo_correction: bool = False,
         dem: Optional[ee.Image] = None,
         driver_index: str = 'NBR',
+        include_segment_indices: bool = False,
     ) -> Tuple[ee.ImageCollection, Dict[int, ee.Image]]:
         """
         Build a continuous annual ``ee.ImageCollection`` ready for GEE ``LandTrendr``.
 
         Each image has Band 0 = inverted ``driver_index`` (``'lt_driver'``) followed
-        by the 6 canonical optical bands ``['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']``.
+        by the 6 canonical optical bands ``['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']``
+        and (when ``include_segment_indices=True``) the 4 sensor-agnostic segment indices
+        ``['NBR', 'NDVI', 'NDMI', 'MNDWI']``.
         """
         ensure_ee_initialized()
         from .data_acquisition import Reflectance_Data, final_Image
@@ -391,8 +424,11 @@ class LandTrendr_fit:
             raw_by_year[y] = raw_comp
 
             driver_band = _compute_inverted_driver_band(raw_comp, driver_index=driver_index)
+            frame_parts: List[ee.Image] = [driver_band, raw_comp.select(LT_OPTICAL_BANDS)]
+            if include_segment_indices:
+                frame_parts.append(_compute_segment_index_bands(raw_comp, indices=SEGMENT_INDICES))
             lt_frame = (
-                ee.Image.cat([driver_band, raw_comp.select(LT_OPTICAL_BANDS)])
+                ee.Image.cat(frame_parts)
                 .toFloat()
                 .set({
                     'system:time_start': ee.Date.fromYMD(y, 7, 1).millis(),
@@ -497,6 +533,248 @@ class LandTrendr_fit:
         return out
 
     # ------------------------------------------------------------------
+    # 3b. Active-Segment Trajectory Features (Option A) & Breakpoint Mask
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_active_segment_bounds(
+        lt_result: ee.Image,
+        target_year: int,
+    ) -> Tuple[ee.Image, ee.Image]:
+        """
+        Resolve per-pixel ``(seg_start_yr, seg_end_yr)`` of the active LandTrendr
+        segment spanning ``target_year`` purely server-side via GEE array algebra.
+
+        Handles start/end boundary vertices and internal breakpoints cleanly:
+        - At the final vertex ``v_M``, only the last segment ``[v_{M-1}, v_M]`` matches.
+        - At an internal vertex ``v_k``, takes the last matching segment ``[v_k, v_{k+1}]``
+          so the post-break state begins cleanly at the break year.
+        - Pixels with fewer than 2 vertices or outside ``[v_0, v_M]`` are safely masked.
+        """
+        lt = lt_result.select('LandTrendr')
+        years_1d = lt.arraySlice(0, 0, 1).arrayProject([1])
+        is_vtx = lt.arraySlice(0, 3, 4).arrayProject([1])
+        vtx_years = years_1d.arrayMask(is_vtx)
+
+        has_segments = vtx_years.arrayLength(0).gte(2)
+        safe_vtx = vtx_years.updateMask(has_segments)
+
+        seg_starts = safe_vtx.arraySlice(0, 0, -1)
+        seg_ends = safe_vtx.arraySlice(0, 1)
+        active_mask = seg_starts.lte(int(target_year)).And(seg_ends.gte(int(target_year)))
+
+        matched_starts = seg_starts.arrayMask(active_mask)
+        matched_ends = seg_ends.arrayMask(active_mask)
+        has_match = matched_starts.arrayLength(0).gt(0)
+
+        seg_start_yr = (
+            matched_starts.updateMask(has_match)
+            .arraySlice(0, -1)
+            .arrayGet([0])
+            .toInt()
+        )
+        seg_end_yr = (
+            matched_ends.updateMask(has_match)
+            .arraySlice(0, -1)
+            .arrayGet([0])
+            .toInt()
+        )
+        return seg_start_yr, seg_end_yr
+
+    @classmethod
+    def extract_segment_features_year(
+        cls,
+        lt_result: ee.Image,
+        target_year: int,
+        years: Sequence[int],
+        indices: Sequence[str] = SEGMENT_INDICES,
+        optical_bands: Sequence[str] = LT_OPTICAL_BANDS,
+        driver_index: str = 'NBR',
+        geometry: Optional[ee.Geometry] = None,
+    ) -> ee.Image:
+        """
+        Extract strictly **segment-constant** active-segment trajectory features
+        (Option A, 30 bands) for ``target_year`` from ``lt_result``:
+
+        - For each normalized index in ``indices`` (``NBR, NDVI, NDMI, MNDWI``):
+          ``<IDX>_start``, ``<IDX>_end``, ``<IDX>_mag``, ``<IDX>_rate`` (16 bands).
+        - For each harmonized optical band in ``optical_bands`` (``BLUE..SWIR2``):
+          ``<BAND>_start``, ``<BAND>_end`` (12 bands).
+        - Shared trajectory metrics: ``seg_dur`` and ``seg_dsnr`` (2 bands).
+
+        Because every band is evaluated strictly at the active segment's start/end
+        vertices, any pixel that remains on the same undisturbed segment across two
+        target years receives bit-for-bit identical predictor values in both periods.
+        """
+        sorted_years = [int(y) for y in years]
+        if int(target_year) not in sorted_years:
+            raise ValueError(
+                f"target_year {target_year} not found in LandTrendr years {sorted_years}."
+            )
+        n_years = len(sorted_years)
+        drv_key = str(driver_index).strip().upper()
+
+        seg_start_yr, seg_end_yr = cls._resolve_active_segment_bounds(
+            lt_result=lt_result,
+            target_year=int(target_year),
+        )
+        seg_dur = seg_end_yr.subtract(seg_start_yr).max(1).toFloat().rename('seg_dur')
+
+        all_years_arr = ee.Image.constant(sorted_years).toArray()
+        start_sel_mask = all_years_arr.eq(seg_start_yr)
+        end_sel_mask = all_years_arr.eq(seg_end_yr)
+
+        def _extract_start_end(band_name: str) -> Tuple[ee.Image, ee.Image]:
+            fit_arr = lt_result.select(f"{band_name}_fit")
+            valid_len = fit_arr.arrayLength(0).eq(n_years)
+            safe_arr = fit_arr.updateMask(valid_len)
+
+            start_hits = safe_arr.arrayMask(start_sel_mask)
+            end_hits = safe_arr.arrayMask(end_sel_mask)
+            s_val = (
+                start_hits.updateMask(start_hits.arrayLength(0).gt(0))
+                .arrayGet([0])
+                .toFloat()
+            )
+            e_val = (
+                end_hits.updateMask(end_hits.arrayLength(0).gt(0))
+                .arrayGet([0])
+                .toFloat()
+            )
+            return s_val, e_val
+
+        feature_bands: List[ee.Image] = []
+        driver_mag_img: Optional[ee.Image] = None
+
+        for raw_idx in indices:
+            idx = str(raw_idx).strip().upper()
+            s_val, e_val = _extract_start_end(idx)
+            mag = e_val.subtract(s_val).toFloat()
+            rate = mag.divide(seg_dur).toFloat()
+            if idx == drv_key:
+                driver_mag_img = mag
+            feature_bands.extend([
+                s_val.rename(f"{idx}_start"),
+                e_val.rename(f"{idx}_end"),
+                mag.rename(f"{idx}_mag"),
+                rate.rename(f"{idx}_rate"),
+            ])
+
+        for b in optical_bands:
+            s_val, e_val = _extract_start_end(b)
+            feature_bands.extend([
+                s_val.rename(f"{b}_start"),
+                e_val.rename(f"{b}_end"),
+            ])
+
+        if driver_mag_img is None:
+            d_start, d_end = _extract_start_end(drv_key)
+            driver_mag_img = d_end.subtract(d_start).toFloat()
+
+        rmse_img = lt_result.select('rmse').toFloat().max(1e-4)
+        seg_dsnr = driver_mag_img.abs().divide(rmse_img).toFloat().rename('seg_dsnr')
+
+        feature_bands.extend([seg_dur, seg_dsnr])
+        seg_img = ee.Image.cat(feature_bands).toFloat()
+
+        if geometry is not None:
+            seg_img = seg_img.clip(geometry)
+
+        return ee.Image(seg_img.set({
+            'temporal_segmentation': 'landtrendr_segment',
+            'target_year': int(target_year),
+        }))
+
+    def extract_segment_features(
+        self,
+        lt_result: ee.Image,
+        years: Sequence[int],
+        target_year_by_period: Dict[str, int],
+        indices: Sequence[str] = SEGMENT_INDICES,
+        optical_bands: Sequence[str] = LT_OPTICAL_BANDS,
+        driver_index: str = 'NBR',
+        aoi: Optional[Any] = None,
+    ) -> Dict[str, ee.Image]:
+        """Extract strictly segment-constant 30-band feature stacks for all target periods."""
+        geometry = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+        return {
+            label: self.extract_segment_features_year(
+                lt_result=lt_result,
+                target_year=t_year,
+                years=years,
+                indices=indices,
+                optical_bands=optical_bands,
+                driver_index=driver_index,
+                geometry=geometry,
+            )
+            for label, t_year in target_year_by_period.items()
+        }
+
+    @staticmethod
+    def extract_break_mask(
+        lt_result: ee.Image,
+        year_past: int,
+        year_future: int,
+        years: Sequence[int],
+        min_mag_threshold: float = 0.10,
+        aoi: Optional[Any] = None,
+    ) -> ee.Image:
+        """
+        Build a binary ``has_break`` mask (``1`` = break/change, ``0`` = undisturbed
+        segment) between ``year_past`` and ``year_future`` from ``lt_result``.
+
+        A pixel is flagged ``has_break = 1`` if:
+        1. LandTrendr placed a vertex strictly between ``(year_past, year_future)``, OR
+        2. The fitted driver index changed by ``>= min_mag_threshold`` between
+           ``year_past`` and ``year_future`` (capturing 1-year endpoint clearings).
+
+        Unfitted/masked pixels default to ``1`` (``unmask(1)``) so downstream
+        consistency models fall back safely to standard transition weights.
+        """
+        y_past, y_future = int(year_past), int(year_future)
+        if y_future <= y_past:
+            raise ValueError(
+                f"year_future ({y_future}) must be strictly greater than year_past ({y_past})."
+            )
+        sorted_years = [int(y) for y in years]
+        if y_past not in sorted_years or y_future not in sorted_years:
+            raise ValueError(
+                f"Both year_past={y_past} and year_future={y_future} must be in years {sorted_years}."
+            )
+
+        lt = lt_result.select('LandTrendr')
+        years_1d = lt.arraySlice(0, 0, 1).arrayProject([1])
+        fit_1d = lt.arraySlice(0, 2, 3).arrayProject([1])
+        is_vtx = lt.arraySlice(0, 3, 4).arrayProject([1])
+
+        vtx_years = years_1d.arrayMask(is_vtx)
+        has_vtx = vtx_years.arrayLength(0).gte(2)
+        between_flags = (
+            vtx_years.updateMask(has_vtx)
+            .gt(y_past)
+            .And(vtx_years.updateMask(has_vtx).lt(y_future))
+        )
+        has_vertex_between = (
+            between_flags.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]).toInt()
+        )
+
+        # Also check fitted driver delta between year_past and year_future
+        past_hits = fit_1d.arrayMask(years_1d.eq(y_past))
+        fut_hits = fit_1d.arrayMask(years_1d.eq(y_future))
+        past_val = past_hits.updateMask(past_hits.arrayLength(0).gt(0)).arrayGet([0])
+        fut_val = fut_hits.updateMask(fut_hits.arrayLength(0).gt(0)).arrayGet([0])
+        large_mag_change = fut_val.subtract(past_val).abs().gte(float(min_mag_threshold)).toInt()
+
+        has_break = has_vertex_between.Or(large_mag_change).unmask(1).toInt().rename('has_break')
+        if aoi is not None:
+            geometry = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+            has_break = has_break.clip(geometry)
+        return ee.Image(has_break.set({
+            'year_past': y_past,
+            'year_future': y_future,
+            'min_mag_threshold': float(min_mag_threshold),
+        }))
+
+    # ------------------------------------------------------------------
     # 4. End-to-End Module 1 Entry Point
     # ------------------------------------------------------------------
     def generate_multitemporal_composites(self, aoi: Any, periods: Any,
@@ -511,12 +789,22 @@ class LandTrendr_fit:
         dem: Optional[ee.Image] = None,
         lt_params: Optional[Dict[str, Any]] = None,
         lt_image: Optional[ee.Image] = None,
+        segmentation_mode: str = 'ftv',
         verbose: bool = True,
     ) -> Dict[str, Any]:
         """
-        Generate despiked, gap-filled multitemporal surface reflectance composites
-        via native GEE ``LandTrendr`` FTV (or slice from a pre-exported ``lt_image``
-        GEE Asset).
+        Generate despiked, gap-filled multitemporal outputs via native GEE
+        ``LandTrendr`` (or slice from a pre-exported ``lt_image`` GEE Asset).
+
+        Parameters
+        ----------
+        segmentation_mode : {'ftv', 'segment'}, default='ftv'
+            - ``'ftv'`` (default): returns 6-band FTV synthetic optical composites.
+            - ``'segment'``: returns 30-band strictly segment-constant active-segment
+              trajectory stacks (Option A: ``NBR/NDVI/NDMI/MNDWI`` start/end/mag/rate
+              + ``BLUE..SWIR2`` start/end + ``seg_dur`` + ``seg_dsnr``), while preserving
+              the 6-band FTV optical composites under ``'optical_composites'`` for
+              visualization and PIF validation backdating.
 
         Note
         ----
@@ -525,6 +813,13 @@ class LandTrendr_fit:
         along a single continuous temporal trajectory.
         """
         ensure_ee_initialized()
+
+        seg_mode = str(segmentation_mode).strip().lower()
+        if seg_mode not in SEGMENT_MODES:
+            raise ValueError(
+                f"Unsupported segmentation_mode '{segmentation_mode}'. Supported: {sorted(SEGMENT_MODES)}"
+            )
+        is_segment = seg_mode == 'segment'
 
         win = self.validate_and_resolve_window(
             periods=periods,
@@ -546,8 +841,9 @@ class LandTrendr_fit:
 
         if verbose:
             self.logger.info(
-                "LandTrendr FTV compositing: mode=%s, years=%d..%d (%d yrs, padded=%s), "
+                "LandTrendr compositing (%s): mode=%s, years=%d..%d (%d yrs, padded=%s), "
                 "seasonal_window=%s, driver=-%s, precomputed_asset=%s",
+                seg_mode,
                 sensor_mode,
                 years[0],
                 years[-1],
@@ -577,6 +873,7 @@ class LandTrendr_fit:
                 apply_topo_correction=apply_topo_correction,
                 dem=dem,
                 driver_index=driver_index,
+                include_segment_indices=is_segment,
             )
             lt_result, merged_params = self.run_landtrendr(
                 annual_collection=annual_col,
@@ -598,12 +895,30 @@ class LandTrendr_fit:
             if target_year_by_period[lbl] in raw_by_year
         }
 
-        return {
-            'composites': fitted_by_period,
+        if is_segment:
+            segment_by_period = self.extract_segment_features(
+                lt_result=lt_result,
+                years=years,
+                target_year_by_period=target_year_by_period,
+                indices=SEGMENT_INDICES,
+                optical_bands=LT_OPTICAL_BANDS,
+                driver_index=driver_index,
+                aoi=aoi,
+            )
+            primary_composites = segment_by_period
+            out_common_bands = list(SEGMENT_FEATURE_BANDS)
+            method_tag = 'landtrendr_segment'
+        else:
+            primary_composites = fitted_by_period
+            out_common_bands = list(LT_OPTICAL_BANDS)
+            method_tag = 'landtrendr_ftv'
+
+        result: Dict[str, Any] = {
+            'composites': primary_composites,
             'raw_composites': raw_by_period,
             'metadata': {
                 lbl: {
-                    'method': 'landtrendr_ftv',
+                    'method': method_tag,
                     'target_year': target_year_by_period[lbl],
                     'sensor_mode': sensor_mode,
                     'seasonal_window': resolved_window,
@@ -611,12 +926,14 @@ class LandTrendr_fit:
                 for lbl in period_order
             },
             'coverage': {lbl: None for lbl in period_order},
-            'common_bands': list(LT_OPTICAL_BANDS),
+            'common_bands': out_common_bands,
             'reference_period': reference_period,
             'period_order': period_order,
             'histogram_matched': False,
+            'is_segment_features': is_segment,
             'temporal_segmentation': {
-                'method': 'landtrendr_ftv',
+                'method': method_tag,
+                'segmentation_mode': seg_mode,
                 'driver_index': str(driver_index).strip().upper(),
                 'sensor_mode': sensor_mode,
                 'years': years,
@@ -629,6 +946,9 @@ class LandTrendr_fit:
                 'used_precomputed_asset': lt_image is not None,
             },
         }
+        if is_segment:
+            result['optical_composites'] = fitted_by_period
+        return result
 
     # ------------------------------------------------------------------
     # 5. Pixel Trajectory Diagnostics
