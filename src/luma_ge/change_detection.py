@@ -18,15 +18,15 @@ import geopandas as gpd
 import rasterio
 from rasterio.crs import CRS
 from rasterio.features import rasterize
-from rasterio.transform import from_origin
-from rasterio.warp import Resampling, reproject, transform_bounds
+from rasterio.transform import array_bounds, from_origin
+from rasterio.warp import Resampling, calculate_default_transform, reproject, transform_bounds
 from shapely.geometry import box, shape
 from shapely.ops import unary_union
 from shapely.validation import make_valid
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 from matplotlib.patches import Patch
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from .ee_config import ensure_ee_initialized
 from .classification_scheme import LULC_Scheme_Manager
@@ -421,6 +421,14 @@ def run_crosstab(
     )
 
 
+def _format_deg(val: float, pos_hemi: str, neg_hemi: str, decimals: int) -> str:
+    """Format decimal degrees with hemisphere suffix."""
+    if abs(val) < 1e-9:
+        return f"{0.0:.{decimals}f}°"
+    hemi = pos_hemi if val > 0 else neg_hemi
+    return f"{abs(val):.{decimals}f}°{hemi}"
+
+
 def _map_axes(
     cat: np.ndarray,
     g: Dict[str, Any],
@@ -428,20 +436,61 @@ def _map_axes(
     labels: List[str],
     title: str
 ) -> plt.Figure:
-    """Internal plotting utility for categorical raster maps."""
+    """Internal plotting utility for categorical raster maps in geographic degrees (EPSG:4326)."""
+    dst_crs = CRS.from_epsg(4326)
+    src_crs = CRS.from_user_input(g["crs"])
+    if src_crs != dst_crs:
+        h, w = cat.shape
+        left, bottom, right, top = array_bounds(h, w, g["transform"])
+        dst_transform, dst_w, dst_h = calculate_default_transform(
+            src_crs, dst_crs, w, h, left, bottom, right, top
+        )
+        cat_ll = np.zeros((dst_h, dst_w), dtype=cat.dtype)
+        reproject(
+            source=cat,
+            destination=cat_ll,
+            src_transform=g["transform"],
+            src_crs=src_crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            dst_nodata=0,
+            resampling=Resampling.nearest,
+        )
+        aoi_ll = g["aoi_utm"].to_crs(dst_crs)
+        xmin, ymin, xmax, ymax = array_bounds(dst_h, dst_w, dst_transform)
+    else:
+        cat_ll = cat
+        aoi_ll = g["aoi_utm"]
+        xmin, ymin, xmax, ymax = array_bounds(*cat.shape, g["transform"])
+
     cmap = ListedColormap(colors)
-    extent = (g["x0"], g["x0"] + g["width"] * g["res_m"], g["y1"] - g["height"] * g["res_m"], g["y1"])
     fig, ax = plt.subplots(figsize=(8, 8))
-    ax.imshow(cat, cmap=cmap, vmin=0, vmax=len(colors) - 1, extent=extent, interpolation="nearest")
-    g["aoi_utm"].boundary.plot(ax=ax, color="black", lw=0.6)
+    ax.imshow(
+        cat_ll,
+        cmap=cmap,
+        vmin=0,
+        vmax=len(colors) - 1,
+        extent=(xmin, xmax, ymin, ymax),
+        interpolation="nearest",
+    )
+    aoi_ll.boundary.plot(ax=ax, color="black", lw=0.6)
     ax.legend(
         handles=[Patch(facecolor=c, edgecolor="grey", label=l) for c, l in zip(colors, labels)],
         loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8
     )
     ax.set_title(title)
-    ax.set_xlabel(f"Easting (m), {g['crs'].to_string()}")
-    ax.set_ylabel("Northing (m)")
-    ax.set_aspect("equal")
+
+    x_dec = max(0, min(4, -math.floor(math.log10(max(xmax - xmin, 1e-6) / 7))))
+    y_dec = max(0, min(4, -math.floor(math.log10(max(ymax - ymin, 1e-6) / 7))))
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=7, steps=[1, 2, 5, 10]))
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=7, steps=[1, 2, 5, 10]))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: _format_deg(v, "E", "W", x_dec)))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _format_deg(v, "N", "S", y_dec)))
+
+    ax.set_xlabel("Longitude (°), EPSG:4326")
+    ax.set_ylabel("Latitude (°)")
+    cos_lat = math.cos(math.radians(0.5 * (ymin + ymax)))
+    ax.set_aspect(1.0 / cos_lat if cos_lat > 1e-6 else 1.0)
     fig.tight_layout()
     return fig
 
