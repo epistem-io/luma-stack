@@ -177,8 +177,8 @@ def auto_initialize():
         )
         return False
 
-from .change_detection import (
-    LULCChangeDetector,
+from .comparison import (
+    lulc_comparison,
     src_info,
     read_map,
     build_grid,
@@ -188,6 +188,8 @@ from .change_detection import (
     plot_change_map,
     plot_class_map,
     plot_top_changes,
+    plot_area_timeseries,
+    compute_area_timeseries,
     save_outputs,
 )
 
@@ -206,7 +208,7 @@ __all__ = [
     'setup_earth_engine',
     'reset_ee_initialization',
     'auto_initialize',
-    'LULCChangeDetector',
+    'lulc_comparison',
     'src_info',
     'read_map',
     'build_grid',
@@ -216,5 +218,7 @@ __all__ = [
     'plot_change_map',
     'plot_class_map',
     'plot_top_changes',
+    'plot_area_timeseries',
+    'compute_area_timeseries',
     'save_outputs',
 ]

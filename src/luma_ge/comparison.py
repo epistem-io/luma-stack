@@ -1,5 +1,5 @@
 """
-Multitemporal Land Use / Land Cover (LULC) Change Detection Module
+Multitemporal Land Use / Land Cover (LULC) Comparison Module
 
 This module provides tools for multitemporal LULC comparison analysis,
 transition matrices (crosstabulation), spatial change mapping, gain/loss accounting,
@@ -9,7 +9,8 @@ and automated reporting.
 import os
 import math
 import logging
-from typing import Optional, Dict, Any, List, Tuple, Union
+import warnings
+from typing import Optional, Dict, Any, List, Tuple, Union, Sequence
 
 import ee
 import numpy as np
@@ -246,13 +247,87 @@ def load_aoi_geometry(src: Union[str, gpd.GeoDataFrame]) -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame(geometry=[geom], crs="EPSG:4326")
 
 
+def _normalize_maps(
+    maps: Union[Dict[int, str], Sequence[Tuple[int, str]]]
+) -> List[Tuple[int, str]]:
+    """Normalize {year: src} or [(year, src), ...] into a sorted list of (year, src)."""
+    items = list(maps.items()) if isinstance(maps, dict) else list(maps)
+    if len(items) < 2:
+        raise ValueError(f"At least 2 time steps are required, got {len(items)}")
+    seen = set()
+    normalized = []
+    for year, src in items:
+        y = int(year)
+        if y in seen:
+            raise ValueError(f"Duplicate year in maps: {y}")
+        seen.add(y)
+        normalized.append((y, src))
+    return sorted(normalized, key=lambda x: x[0])
+
+
+def _comparison_pairs(years: List[int]) -> List[Tuple[int, int]]:
+    """Return consecutive pairs plus overall (first, last) when 3+ years are provided."""
+    pairs = [(years[i], years[i + 1]) for i in range(len(years) - 1)]
+    if len(years) >= 3:
+        pairs.append((years[0], years[-1]))
+    return pairs
+
+
+def _pair_aligned(aligned: Dict[str, Any], y1: int, y2: int) -> Dict[str, Any]:
+    """Build a 2-timestep aligned view for pair (y1, y2) using pixels valid in both years."""
+    valid_by_year = aligned["valid_by_year"]
+    v1, v2 = valid_by_year[y1], valid_by_year[y2]
+    valid = v1 & v2
+    if not valid.any():
+        raise ValueError(f"No pixels are valid in both {y1} and {y2} inside the AOI")
+    aoi_mask = aligned["aoi_mask"]
+    px_ha = aligned["px_ha"]
+    n_aoi = int(aoi_mask.sum())
+    area_summary = pd.DataFrame(
+        [
+            ("AOI area, vector", aligned["grid"]["aoi_utm"].area.sum() / 10_000),
+            ("AOI area, raster", n_aoi * px_ha),
+            (f"Included (valid in {y1} and {y2})", int(valid.sum()) * px_ha),
+            (f"Excluded: nodata in {y1} only", int((aoi_mask & ~v1 & v2).sum()) * px_ha),
+            (f"Excluded: nodata in {y2} only", int((aoi_mask & v1 & ~v2).sum()) * px_ha),
+            ("Excluded: nodata in both", int((aoi_mask & ~v1 & ~v2).sum()) * px_ha),
+            ("Excluded total", (n_aoi - int(valid.sum())) * px_ha),
+        ],
+        columns=["item", "area_ha"],
+    )
+    area_summary["pct_of_aoi_raster"] = np.where(
+        area_summary["item"] == "AOI area, vector", np.nan, area_summary["area_ha"] / (n_aoi * px_ha) * 100
+    )
+    infos = aligned["infos"]
+    info = pd.DataFrame(
+        [
+            ("t1 source", infos[y1]["src"]), ("t1 year", y1),
+            ("t2 source", infos[y2]["src"]), ("t2 year", y2),
+            ("t1 native resolution (m)", round(infos[y1]["res_m"], 2)),
+            ("t2 native resolution (m)", round(infos[y2]["res_m"], 2)),
+            ("analysis CRS", aligned["grid"]["crs"].to_string()),
+            ("analysis resolution (m)", aligned["grid"]["res_m"]),
+            ("grid size (cols x rows)", f"{aligned['grid']['width']} x {aligned['grid']['height']}"),
+            ("resampling", "nearest neighbour"),
+        ],
+        columns=["item", "value"],
+    )
+    return dict(
+        a1=aligned["arrays"][y1],
+        a2=aligned["arrays"][y2],
+        valid=valid,
+        grid=aligned["grid"],
+        px_ha=px_ha,
+        area_summary=area_summary,
+        info=info,
+        aoi_mask=aoi_mask,
+    )
+
+
 def validate_and_align(
-    t1_src: str,
-    t2_src: str,
+    maps: Union[Dict[int, str], Sequence[Tuple[int, str]]],
     aoi_src: Union[str, gpd.GeoDataFrame],
     lookup: pd.DataFrame,
-    t1_year: int,
-    t2_year: int,
     target_res_m: Optional[float] = None,
     max_res_ratio: float = 2.0,
     max_pixels: int = 150_000_000,
@@ -260,31 +335,28 @@ def validate_and_align(
     nodata: int = NODATA
 ) -> Dict[str, Any]:
     """
-    Complete validation and alignment workflow for multitemporal LULC comparisons.
+    Complete validation and alignment workflow for multitemporal LULC comparisons (2 or more years).
     """
-    if not t1_year < t2_year:
-        raise ValueError(f"t2 year ({t2_year}) must be later than t1 year ({t1_year})")
+    sorted_maps = _normalize_maps(maps)
+    years = [y for y, _ in sorted_maps]
 
     aoi_ll = load_aoi_geometry(aoi_src)
-    info_t1 = src_info(t1_src, aoi_ll)
-    info_t2 = src_info(t2_src, aoi_ll)
+    infos = {y: src_info(src, aoi_ll) for y, src in sorted_maps}
 
-    for label, inf in (("t1", info_t1), ("t2", info_t2)):
+    for y, inf in infos.items():
         if not inf["hits_aoi"]:
-            raise ValueError(f"{label} map does not overlap the AOI")
+            raise ValueError(f"{y} map does not overlap the AOI")
 
-    ratio = max(info_t1["res_m"], info_t2["res_m"]) / min(info_t1["res_m"], info_t2["res_m"])
+    res_vals = [inf["res_m"] for inf in infos.values()]
+    ratio = max(res_vals) / min(res_vals)
     if ratio > max_res_ratio:
-        raise ValueError(
-            f"Resolutions differ too much ({info_t1['res_m']:.1f} m vs {info_t2['res_m']:.1f} m, "
-            f"ratio {ratio:.1f} > {max_res_ratio})"
-        )
+        res_str = ", ".join(f"{y}: {infos[y]['res_m']:.1f} m" for y in years)
+        raise ValueError(f"Resolutions differ too much ({res_str}; ratio {ratio:.1f} > {max_res_ratio})")
 
-    res = target_res_m or round(info_t1["res_m"], 1)
+    res = target_res_m or round(infos[years[0]]["res_m"], 1)
     grid = build_grid(aoi_ll, res, max_pixels=max_pixels)
 
-    a1 = read_map(t1_src, grid, label="t1", extra_nodata=extra_nodata, nodata=nodata)
-    a2 = read_map(t2_src, grid, label="t2", extra_nodata=extra_nodata, nodata=nodata)
+    arrays = {y: read_map(src, grid, label=str(y), extra_nodata=extra_nodata, nodata=nodata) for y, src in sorted_maps}
 
     aoi_mask = rasterize(
         [(grid["aoi_utm"].geometry.iloc[0], 1)],
@@ -297,59 +369,73 @@ def validate_and_align(
     if not aoi_mask.any():
         raise ValueError("AOI is smaller than one pixel on the grid")
 
-    v1, v2 = a1 != nodata, a2 != nodata
-
     known_ids = set(lookup["id"])
-    for label, arr, v in (("t1", a1, v1), ("t2", a2, v2)):
+    valid_by_year: Dict[int, np.ndarray] = {}
+    for y in years:
+        arr = arrays[y]
+        v = arr != nodata
         missing = sorted(set(np.unique(arr[aoi_mask & v]).tolist()) - known_ids)
         if missing:
-            raise ValueError(f"{label}: class IDs not in lookup table: {missing}")
+            raise ValueError(f"{y}: class IDs not in lookup table: {missing}")
+        valid_by_year[y] = aoi_mask & v
 
-    valid = aoi_mask & v1 & v2
-    if not valid.any():
-        raise ValueError("No pixels are valid in both maps inside the AOI")
+    valid_all = np.logical_and.reduce(list(valid_by_year.values()))
+    valid_any = np.logical_or.reduce(list(valid_by_year.values()))
+    if len(years) >= 3 and (valid_any & ~valid_all).any():
+        diff_px = int((valid_any & ~valid_all).sum())
+        msg = (
+            f"Nodata pixels differ across years ({diff_px:,} AOI pixels valid in some years but not others). "
+            "Per-pair valid masks will be used, so total included area may differ between transition pairs."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=2)
 
     px_ha = res ** 2 / 10_000
     n_aoi = int(aoi_mask.sum())
-    area_summary = pd.DataFrame(
-        [
-            ("AOI area, vector", grid["aoi_utm"].area.sum() / 10_000),
-            ("AOI area, raster", n_aoi * px_ha),
-            ("Included (valid in t1 and t2)", int(valid.sum()) * px_ha),
-            ("Excluded: nodata in t1 only", int((aoi_mask & ~v1 & v2).sum()) * px_ha),
-            ("Excluded: nodata in t2 only", int((aoi_mask & v1 & ~v2).sum()) * px_ha),
-            ("Excluded: nodata in both", int((aoi_mask & ~v1 & ~v2).sum()) * px_ha),
-            ("Excluded total", (n_aoi - int(valid.sum())) * px_ha),
-        ],
-        columns=["item", "area_ha"],
+
+    base = dict(
+        years=years,
+        arrays=arrays,
+        valid_by_year=valid_by_year,
+        infos=infos,
+        grid=grid,
+        px_ha=px_ha,
+        aoi_mask=aoi_mask,
     )
+
+    if len(years) == 2:
+        pair_view = _pair_aligned(base, years[0], years[1])
+        base.update(pair_view)
+        return base
+
+    # Summary tables for 3+ years
+    rows = [
+        ("AOI area, vector", grid["aoi_utm"].area.sum() / 10_000),
+        ("AOI area, raster", n_aoi * px_ha),
+        ("Included in all years", int(valid_all.sum()) * px_ha),
+    ]
+    for y in years:
+        v = valid_by_year[y]
+        rows.append((f"Valid in {y}", int(v.sum()) * px_ha))
+        rows.append((f"Excluded (nodata) in {y}", int((aoi_mask & ~v).sum()) * px_ha))
+    area_summary = pd.DataFrame(rows, columns=["item", "area_ha"])
     area_summary["pct_of_aoi_raster"] = np.where(
         area_summary["item"] == "AOI area, vector", np.nan, area_summary["area_ha"] / (n_aoi * px_ha) * 100
     )
 
-    info = pd.DataFrame(
-        [
-            ("t1 source", t1_src), ("t1 year", t1_year),
-            ("t2 source", t2_src), ("t2 year", t2_year),
-            ("t1 native resolution (m)", round(info_t1["res_m"], 2)),
-            ("t2 native resolution (m)", round(info_t2["res_m"], 2)),
-            ("analysis CRS", grid["crs"].to_string()), ("analysis resolution (m)", res),
-            ("grid size (cols x rows)", f"{grid['width']} x {grid['height']}"),
-            ("resampling", "nearest neighbour"),
-        ],
-        columns=["item", "value"],
-    )
+    info_rows = [(f"{y} source", infos[y]["src"]) for y in years]
+    info_rows += [(f"{y} native resolution (m)", round(infos[y]["res_m"], 2)) for y in years]
+    info_rows += [
+        ("analysis CRS", grid["crs"].to_string()),
+        ("analysis resolution (m)", res),
+        ("grid size (cols x rows)", f"{grid['width']} x {grid['height']}"),
+        ("resampling", "nearest neighbour"),
+    ]
+    info = pd.DataFrame(info_rows, columns=["item", "value"])
 
-    return dict(
-        a1=a1,
-        a2=a2,
-        valid=valid,
-        grid=grid,
-        px_ha=px_ha,
-        area_summary=area_summary,
-        info=info,
-        aoi_mask=aoi_mask
-    )
+    base["area_summary"] = area_summary
+    base["info"] = info
+    return base
 
 
 def run_crosstab(
@@ -616,6 +702,49 @@ def plot_top_changes(
     return fig
 
 
+def compute_area_timeseries(aligned: Dict[str, Any], lookup: pd.DataFrame) -> pd.DataFrame:
+    """Compute per-class area (ha) and share (%) across all aligned years."""
+    ids = lookup["id"].to_numpy()
+    names = lookup["name"].to_numpy()
+    df = pd.DataFrame({"id": ids, "class": names})
+    px_ha = aligned["px_ha"]
+    for y in aligned["years"]:
+        arr = aligned["arrays"][y]
+        valid = aligned["valid_by_year"][y]
+        idx = np.searchsorted(ids, arr[valid])
+        counts = np.bincount(idx, minlength=len(ids))
+        area = counts * px_ha
+        total = area.sum()
+        df[f"{y}_ha"] = area
+        df[f"{y}_pct"] = area / total * 100 if total > 0 else 0.0
+    return df
+
+
+def plot_area_timeseries(
+    ts: pd.DataFrame,
+    lookup: pd.DataFrame,
+    years: List[int],
+) -> plt.Figure:
+    """Plot class area trajectories (ha) across multiple years."""
+    colors = dict(zip(lookup["id"], lookup["color"]))
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for _, row in ts.iterrows():
+        cid = int(row["id"])
+        color = colors.get(cid)
+        c = color if isinstance(color, str) and color.startswith("#") else None
+        vals = [row[f"{y}_ha"] for y in years]
+        ax.plot(years, vals, marker="o", linewidth=2, label=row["class"], color=c)
+    ax.set_xticks(years)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.set_xlabel("Year")
+    ax.set_ylabel("Area (ha)")
+    ax.set_title(f"LULC class area time series, {years[0]} to {years[-1]}")
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
 def save_outputs(
     out_dir: str,
     aligned: Dict[str, Any],
@@ -653,25 +782,38 @@ def save_outputs(
                 width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
                 ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
     for name, fig in figs.items():
-        fig.savefig(os.path.join(out_dir, f"{name}.png"), dpi=200, bbox_inches="tight")
+        fig_path = os.path.join(out_dir, f"{name}.png")
+        os.makedirs(os.path.dirname(fig_path), exist_ok=True)
+        fig.savefig(fig_path, dpi=200, bbox_inches="tight")
     return xlsx
 
 
-class LULCChangeDetector:
-    """
-    Multitemporal Land Use / Land Cover (LULC) Change Detection and Crosstabulation Engine.
+def _auto_focus_ids(target_fc: Any, lookup: pd.DataFrame, gl: pd.DataFrame) -> List[int]:
+    """Resolve focus_class_id specification into a list of integer class IDs."""
+    if target_fc is None:
+        return []
+    if isinstance(target_fc, str) and target_fc.lower() == "all":
+        return lookup["id"].tolist()
+    if isinstance(target_fc, str) and target_fc.lower() == "auto":
+        return [int(gl.loc[(gl["gain_ha"] + gl["loss_ha"]).idxmax(), "id"])]
+    if isinstance(target_fc, (list, tuple, set)):
+        return [int(i) for i in target_fc]
+    return [int(target_fc)]
 
-    Encapsulates input validation, raster alignment, matrix computation,
-    visualization, and reporting with production-ready defaults.
+
+class lulc_comparison:
+    """
+    Multitemporal Land Use / Land Cover (LULC) Comparison and Crosstabulation Engine.
+
+    Supports 2 or more time steps via `maps={year: src, ...}` (or `[(year, src), ...]`).
+    For 2 years, produces a single transition analysis; for 3+ years, analyses all
+    consecutive pairs, the overall (first -> last) pair, and a class area time series.
     """
     def __init__(
         self,
-        t1_src: str,
-        t2_src: str,
+        maps: Union[Dict[int, str], Sequence[Tuple[int, str]]],
         aoi_src: Union[str, gpd.GeoDataFrame],
         lookup_csv: Union[str, pd.DataFrame],
-        t1_year: int,
-        t2_year: int,
         out_dir: Optional[str] = None,
         focus_class_id: Any = "auto",
         target_res_m: Optional[float] = None,
@@ -682,12 +824,11 @@ class LULCChangeDetector:
         m_per_deg: float = M_PER_DEG,
         ee_project: Optional[str] = None,
     ):
-        self.t1_src = t1_src
-        self.t2_src = t2_src
+        sorted_maps = _normalize_maps(maps)
+        self.maps: Dict[int, str] = dict(sorted_maps)
+        self.years: List[int] = [y for y, _ in sorted_maps]
         self.aoi_src = aoi_src
         self.lookup_csv = lookup_csv
-        self.t1_year = t1_year
-        self.t2_year = t2_year
         self.out_dir = out_dir
         self.focus_class_id = focus_class_id
         self.target_res_m = target_res_m
@@ -700,16 +841,13 @@ class LULCChangeDetector:
 
         self.lookup: Optional[pd.DataFrame] = None
         self.aoi_ll: Optional[gpd.GeoDataFrame] = None
-        self.info_t1: Optional[Dict[str, Any]] = None
-        self.info_t2: Optional[Dict[str, Any]] = None
+        self.infos: Optional[Dict[int, Dict[str, Any]]] = None
         self.aligned: Optional[Dict[str, Any]] = None
         self.tables: Optional[Dict[str, Any]] = None
         self.figures: Dict[str, plt.Figure] = {}
 
     def load_inputs(self) -> Dict[str, Any]:
-        """
-        Load classification scheme and dissolved AOI, and inspect source metadata.
-        """
+        """Load classification scheme, dissolved AOI, and source metadata for each year."""
         if isinstance(self.lookup_csv, pd.DataFrame):
             self.lookup = self.lookup_csv
         else:
@@ -720,43 +858,39 @@ class LULCChangeDetector:
         else:
             self.aoi_ll = load_aoi_geometry(self.aoi_src)
 
-        self.info_t1 = src_info(self.t1_src, self.aoi_ll, m_per_deg=self.m_per_deg)
-        self.info_t2 = src_info(self.t2_src, self.aoi_ll, m_per_deg=self.m_per_deg)
-        return dict(lookup=self.lookup, aoi=self.aoi_ll, info_t1=self.info_t1, info_t2=self.info_t2)
+        self.infos = {
+            y: src_info(src, self.aoi_ll, m_per_deg=self.m_per_deg)
+            for y, src in self.maps.items()
+        }
+        return dict(lookup=self.lookup, aoi=self.aoi_ll, infos=self.infos)
 
     def validate_multitemporal_inputs(self) -> Dict[str, Any]:
         """Validate input coverage, temporal order, and resolutions."""
-        if self.aoi_ll is None:
+        if self.infos is None:
             self.load_inputs()
-        if not self.t1_year < self.t2_year:
-            raise ValueError(f"t2 year ({self.t2_year}) must be later than t1 year ({self.t1_year})")
-        for label, inf in (("t1", self.info_t1), ("t2", self.info_t2)):
+        for y, inf in self.infos.items():
             if not inf["hits_aoi"]:
-                raise ValueError(f"{label} map does not overlap the AOI")
-        ratio = max(self.info_t1["res_m"], self.info_t2["res_m"]) / min(self.info_t1["res_m"], self.info_t2["res_m"])
+                raise ValueError(f"{y} map does not overlap the AOI")
+        res_vals = [inf["res_m"] for inf in self.infos.values()]
+        ratio = max(res_vals) / min(res_vals)
         if ratio > self.max_res_ratio:
-            raise ValueError(
-                f"Resolutions differ too much ({self.info_t1['res_m']:.1f} m vs {self.info_t2['res_m']:.1f} m, "
-                f"ratio {ratio:.1f} > {self.max_res_ratio})"
-            )
-        return dict(info_t1=self.info_t1, info_t2=self.info_t2)
+            res_str = ", ".join(f"{y}: {self.infos[y]['res_m']:.1f} m" for y in self.years)
+            raise ValueError(f"Resolutions differ too much ({res_str}; ratio {ratio:.1f} > {self.max_res_ratio})")
+        return dict(infos=self.infos)
 
     def align(self) -> Dict[str, Any]:
-        """Align both rasters to the common target UTM grid and validate class IDs."""
+        """Align all rasters to the common target UTM grid and validate class IDs."""
         if self.lookup is None or self.aoi_ll is None:
             self.load_inputs()
         self.aligned = validate_and_align(
-            t1_src=self.t1_src,
-            t2_src=self.t2_src,
+            maps=self.maps,
             aoi_src=self.aoi_ll,
             lookup=self.lookup,
-            t1_year=self.t1_year,
-            t2_year=self.t2_year,
             target_res_m=self.target_res_m,
             max_res_ratio=self.max_res_ratio,
             max_pixels=self.max_pixels,
             extra_nodata=self.extra_nodata,
-            nodata=self.nodata
+            nodata=self.nodata,
         )
         return self.aligned
 
@@ -764,68 +898,110 @@ class LULCChangeDetector:
         """Alias for align()."""
         return self.align()
 
+    def _get_pair_aligned(self, y1: int, y2: int) -> Dict[str, Any]:
+        if len(self.years) == 2 and (y1, y2) == (self.years[0], self.years[1]):
+            return self.aligned
+        return _pair_aligned(self.aligned, y1, y2)
+
     def compute_spatial_transitions(self) -> Dict[str, Any]:
-        """Compute transition matrix and change tables."""
+        """Compute transition matrix and change tables (or per-pair + time series for 3+ years)."""
         if self.aligned is None:
             self.align()
-        self.tables = run_crosstab(self.aligned, self.lookup, self.t1_year, self.t2_year)
+        if len(self.years) == 2:
+            self.tables = run_crosstab(self.aligned, self.lookup, self.years[0], self.years[1])
+            return self.tables
+
+        pairs = _comparison_pairs(self.years)
+        pair_tables = {
+            (y1, y2): run_crosstab(self._get_pair_aligned(y1, y2), self.lookup, y1, y2)
+            for y1, y2 in pairs
+        }
+        self.tables = {
+            "pairs": pair_tables,
+            "area_timeseries": compute_area_timeseries(self.aligned, self.lookup),
+        }
         return self.tables
 
-    def plot_gain_loss(self) -> plt.Figure:
+    def _pair_or_default(self, y1: Optional[int], y2: Optional[int]) -> Tuple[int, int]:
+        if y1 is None and y2 is None:
+            return self.years[0], self.years[-1]
+        if y1 is None or y2 is None:
+            raise ValueError("Both y1 and y2 must be provided when specifying a pair")
+        return y1, y2
+
+    def _pair_tables(self, y1: int, y2: int) -> Dict[str, Any]:
+        if len(self.years) == 2:
+            return self.tables
+        return self.tables["pairs"][(y1, y2)]
+
+    def plot_gain_loss(self, y1: Optional[int] = None, y2: Optional[int] = None) -> plt.Figure:
         """Plot horizontal gain and loss bar chart with Net markers."""
         if self.tables is None:
             self.compute_spatial_transitions()
-        return plot_gain_loss(self.tables["gain_loss"], self.t1_year, self.t2_year)
+        py1, py2 = self._pair_or_default(y1, y2)
+        return plot_gain_loss(self._pair_tables(py1, py2)["gain_loss"], py1, py2)
 
-    def plot_change_map(self) -> plt.Figure:
+    def plot_change_map(self, y1: Optional[int] = None, y2: Optional[int] = None) -> plt.Figure:
         """Plot binary changed vs unchanged map."""
         if self.aligned is None:
             self.align()
-        return plot_change_map(self.aligned, self.t1_year, self.t2_year)
+        py1, py2 = self._pair_or_default(y1, y2)
+        return plot_change_map(self._get_pair_aligned(py1, py2), py1, py2)
 
-    def plot_class_map(self, class_id: int, class_name: Optional[str] = None) -> plt.Figure:
+    def plot_class_map(
+        self,
+        class_id: int,
+        class_name: Optional[str] = None,
+        y1: Optional[int] = None,
+        y2: Optional[int] = None,
+    ) -> plt.Figure:
         """Plot persistence/gain/loss map for a specific class ID."""
         if self.aligned is None:
             self.align()
         if class_name is None:
             matching = self.lookup.loc[self.lookup["id"] == class_id, "name"]
             class_name = matching.iloc[0] if len(matching) > 0 else f"Class {class_id}"
-        return plot_class_map(self.aligned, class_id, class_name, self.t1_year, self.t2_year)
+        py1, py2 = self._pair_or_default(y1, y2)
+        return plot_class_map(self._get_pair_aligned(py1, py2), class_id, class_name, py1, py2)
 
-    def plot_top_changes(self) -> plt.Figure:
+    def plot_top_changes(self, y1: Optional[int] = None, y2: Optional[int] = None) -> plt.Figure:
         """Plot top 10 spatial transition pairs bar chart."""
         if self.tables is None:
             self.compute_spatial_transitions()
-        return plot_top_changes(self.tables["top10"], self.lookup, self.t1_year, self.t2_year)
+        py1, py2 = self._pair_or_default(y1, y2)
+        return plot_top_changes(self._pair_tables(py1, py2)["top10"], self.lookup, py1, py2)
 
-    def plot_all(self, focus_class_id: Any = None) -> Dict[str, plt.Figure]:
-        """Generate all figures (gain/loss, change map, class maps, top 10 changes)."""
+    def plot_area_timeseries(self) -> plt.Figure:
+        """Plot class area trajectories across all years."""
         if self.tables is None:
             self.compute_spatial_transitions()
+        ts = self.tables["area_timeseries"] if "area_timeseries" in self.tables else compute_area_timeseries(self.aligned, self.lookup)
+        return plot_area_timeseries(ts, self.lookup, self.years)
 
-        target_fc = focus_class_id if focus_class_id is not None else self.focus_class_id
-        gl = self.tables["gain_loss"]
-
+    def _plot_pair(self, y1: int, y2: int, target_fc: Any, prefix: str = "") -> Dict[str, plt.Figure]:
+        gl = self._pair_tables(y1, y2)["gain_loss"]
         figs = {
-            "gain_loss_chart": self.plot_gain_loss(),
-            "change_map": self.plot_change_map(),
+            f"{prefix}gain_loss_chart": self.plot_gain_loss(y1, y2),
+            f"{prefix}change_map": self.plot_change_map(y1, y2),
         }
+        for cid in _auto_focus_ids(target_fc, self.lookup, gl):
+            figs[f"{prefix}class_map_{cid}"] = self.plot_class_map(cid, y1=y1, y2=y2)
+        figs[f"{prefix}top10_changes"] = self.plot_top_changes(y1, y2)
+        return figs
 
-        if target_fc is None:
-            focus_ids = []
-        elif isinstance(target_fc, str) and target_fc.lower() == "all":
-            focus_ids = self.lookup["id"].tolist()
-        elif isinstance(target_fc, str) and target_fc.lower() == "auto":
-            focus_ids = [int(gl.loc[(gl["gain_ha"] + gl["loss_ha"]).idxmax(), "id"])]
-        elif isinstance(target_fc, (list, tuple, set)):
-            focus_ids = [int(i) for i in target_fc]
+    def plot_all(self, focus_class_id: Any = None) -> Dict[str, plt.Figure]:
+        """Generate all figures (for 2 years: single set; for 3+ years: timeseries + each pair)."""
+        if self.tables is None:
+            self.compute_spatial_transitions()
+        target_fc = focus_class_id if focus_class_id is not None else self.focus_class_id
+
+        if len(self.years) == 2:
+            figs = self._plot_pair(self.years[0], self.years[1], target_fc)
         else:
-            focus_ids = [int(target_fc)]
+            figs = {"area_timeseries": self.plot_area_timeseries()}
+            for y1, y2 in _comparison_pairs(self.years):
+                figs.update(self._plot_pair(y1, y2, target_fc, prefix=f"{y1}_{y2}/"))
 
-        for cid in focus_ids:
-            figs[f"class_map_{cid}"] = self.plot_class_map(cid)
-
-        figs["top10_changes"] = self.plot_top_changes()
         self.figures = figs
         return figs
 
@@ -836,7 +1012,43 @@ class LULCChangeDetector:
             raise ValueError("No out_dir specified to save outputs")
         if not self.figures:
             self.plot_all()
-        return save_outputs(target_dir, self.aligned, self.tables, self.figures, self.t1_year, self.t2_year)
+
+        if len(self.years) == 2:
+            return save_outputs(target_dir, self.aligned, self.tables, self.figures, self.years[0], self.years[1])
+
+        os.makedirs(target_dir, exist_ok=True)
+        summary_xlsx = os.path.join(target_dir, f"lulc_summary_{self.years[0]}_{self.years[-1]}.xlsx")
+        summary_sheets = {
+            "info": (self.aligned["info"], False, 2),
+            "area_summary": (self.aligned["area_summary"], False, 2),
+            "area_timeseries": (self.tables["area_timeseries"], False, 2),
+        }
+        with pd.ExcelWriter(summary_xlsx, engine="openpyxl") as xw:
+            for name, (df, keep_index, decimals) in summary_sheets.items():
+                df.round(decimals).to_excel(xw, sheet_name=name, index=keep_index)
+            for ws in xw.book.worksheets:
+                for col in ws.columns:
+                    width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+                    ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
+
+        for y1, y2 in _comparison_pairs(self.years):
+            prefix = f"{y1}_{y2}/"
+            pair_figs = {k[len(prefix):]: v for k, v in self.figures.items() if k.startswith(prefix)}
+            pair_figs_prefixed = {f"{prefix}{k}": v for k, v in pair_figs.items()}
+            save_outputs(
+                target_dir,
+                self._get_pair_aligned(y1, y2),
+                self._pair_tables(y1, y2),
+                pair_figs_prefixed,
+                y1,
+                y2,
+            )
+
+        if "area_timeseries" in self.figures:
+            self.figures["area_timeseries"].savefig(
+                os.path.join(target_dir, "area_timeseries.png"), dpi=200, bbox_inches="tight"
+            )
+        return summary_xlsx
 
     def run(self, focus_class_id: Any = None, out_dir: Optional[str] = None) -> Dict[str, Any]:
         """Execute the full multitemporal analysis end-to-end."""
