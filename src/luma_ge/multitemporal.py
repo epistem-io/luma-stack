@@ -516,6 +516,11 @@ def compute_multitemporal_predictors(composites_by_period: Dict[str, Any], aoi, 
             for label in period_order:
                 sd, ed = period_dates[label]
                 if sd and ed:
+                    period_sensor = str(sensors_by_period.get(label, "")).upper()
+                    is_landsat_period = period_sensor.startswith("L") or "LANDSAT" in period_sensor
+                    s1_target_scale = s1_opts.get("target_scale")
+                    if s1_target_scale is None and is_landsat_period:
+                        s1_target_scale = 30.0
                     s1_img = sar_calc.get_sentinel1(
                         aoi=aoi,
                         start_date=sd,
@@ -525,6 +530,7 @@ def compute_multitemporal_predictors(composites_by_period: Dict[str, Any], aoi, 
                         speckle_filter=s1_opts.get('speckle_filter', 'focal_median'),
                         filter_radius_m=s1_opts.get('filter_radius_m', 30.0),
                         include_ratio=True,
+                        target_scale=s1_target_scale,
                     )
                     if s1_img is not None:
                         s1_by_period[label] = s1_img.select(selections['s1_bands'])

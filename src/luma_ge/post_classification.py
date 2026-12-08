@@ -202,7 +202,9 @@ class consistency_analysis:
                     if col_vals.dtype == object or pd.api.types.is_string_dtype(col_vals):
                         for cid, r_lbl in row_map.items():
                             val = parsed.loc[r_lbl, c_lbl]
-                            if pd.notna(val).any():
+                            if isinstance(val, pd.Series):
+                                val = val.iloc[0] if not val.empty else None
+                            if bool(pd.notna(val)):
                                 key = str(val).strip().lower()
                                 if key and key not in name_to_id:
                                     name_to_id[key] = cid

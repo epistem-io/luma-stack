@@ -688,31 +688,31 @@ class predictor_catalog:
             "name": "VV",
             "category": "Polarisasi Radar",
             "long_name": "Sentinel-1 VV Backscatter",
-            "sensor": "SENTINEL",
+            "sensor": "ALL",
             "type": "radar",
             "min_date": "2014-10-03",
-            "description": "Vertical-transmit Vertical-receive C-band backscatter (10m, dB)",
-            "sensor_note": "Available when Sentinel workflow is selected (active >= Oct 2014)",
+            "description": "Vertical-transmit Vertical-receive C-band backscatter (10m native / 30m resampled for Landsat, dB)",
+            "sensor_note": "Available for Sentinel-2 (10m) and Landsat (resampled to 30m) workflows (active >= Oct 2014)",
         },
         "VH": {
             "name": "VH",
             "category": "Polarisasi Radar",
             "long_name": "Sentinel-1 VH Backscatter",
-            "sensor": "SENTINEL",
+            "sensor": "ALL",
             "type": "radar",
             "min_date": "2014-10-03",
-            "description": "Vertical-transmit Horizontal-receive C-band backscatter (10m, dB)",
-            "sensor_note": "Available when Sentinel workflow is selected (active >= Oct 2014)",
+            "description": "Vertical-transmit Horizontal-receive C-band backscatter (10m native / 30m resampled for Landsat, dB)",
+            "sensor_note": "Available for Sentinel-2 (10m) and Landsat (resampled to 30m) workflows (active >= Oct 2014)",
         },
         "VV-VH Ratio": {
             "name": "VV-VH Ratio",
             "category": "Polarisasi Radar",
             "long_name": "Sentinel-1 VV/VH Polarization Ratio",
-            "sensor": "SENTINEL",
+            "sensor": "ALL",
             "type": "radar",
             "min_date": "2014-10-03",
-            "description": "Sentinel-1 cross-polarization ratio (VV - VH in dB)",
-            "sensor_note": "Available when Sentinel workflow is selected (active >= Oct 2014)",
+            "description": "Sentinel-1 cross-polarization ratio (VV - VH in dB; 10m native / 30m resampled for Landsat)",
+            "sensor_note": "Available for Sentinel-2 (10m) and Landsat (resampled to 30m) workflows (active >= Oct 2014)",
         },
         "HH": {
             "name": "HH",
@@ -2279,6 +2279,9 @@ class PredictorCalculation:
                         )
                     else:
                         s1_opts = predictor_config.get("sentinel1_options", {}) or {}
+                        s1_target_scale = s1_opts.get("target_scale")
+                        if s1_target_scale is None and detected_sensor == "LANDSAT":
+                            s1_target_scale = 30.0
                         s1_image = self.sar_calc.get_sentinel1(
                             aoi=aoi,
                             start_date=start_date,
@@ -2288,6 +2291,7 @@ class PredictorCalculation:
                             speckle_filter=s1_opts.get("speckle_filter", "focal_median"),
                             filter_radius_m=s1_opts.get("filter_radius_m", 30.0),
                             include_ratio=True,
+                            target_scale=s1_target_scale,
                         )
                         if s1_image is None:
                             result["warnings"].append(
