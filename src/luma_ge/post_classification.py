@@ -1,8 +1,8 @@
 """
-Post-Classification Consistency Analysis Module (Standalone)
+Post-Classification Consistency Analysis Module 
 
-Provides transition matrix validation, Earth Engine cross-tabulation and spatial
-inconsistency mapping, and multitemporal consistency correction via:
+Earth Engine cross-tabulation and spatial inconsistency mapping modules for multitemporal analyis. 
+Inconsistent transition is corrected using one of two methods:
 1. **Primary (HMM / Viterbi Constrained MAP)** over ``MULTIPROBABILITY`` soft stacks
    (both ``anchor_reference=True`` keeping the latest reference map fixed and
    ``anchor_reference=False`` for joint N-period Viterbi decoding, with optional
@@ -25,10 +25,11 @@ from .ee_config import ensure_ee_initialized
 
 logger = logging.getLogger(__name__)
 
+#inconsistent transition penalty for log-likelihood scoring (HMM/Viterbi)
 _FORBIDDEN_LOG_PENALTY = -1e6
 _PROB_EPSILON = 1e-6
 
-###Setup
+#Setup
 def _parse_int_id(val: Any) -> int:
     """Parse an integer class ID from int, float, or numeric string."""
     if isinstance(val, bool):
@@ -140,7 +141,7 @@ class consistency_analysis:
         if id_index_cols and not isinstance(df.index, pd.MultiIndex):
             df = df.set_index(id_index_cols[0])
         return df
-
+    #check if the tranisition matrix is invalid
     def validate_transition_matrix(
         self,
         matrix: Any,
@@ -201,7 +202,7 @@ class consistency_analysis:
                     if col_vals.dtype == object or pd.api.types.is_string_dtype(col_vals):
                         for cid, r_lbl in row_map.items():
                             val = parsed.loc[r_lbl, c_lbl]
-                            if pd.notna(val):
+                            if pd.notna(val).any():
                                 key = str(val).strip().lower()
                                 if key and key not in name_to_id:
                                     name_to_id[key] = cid
@@ -333,20 +334,16 @@ class consistency_analysis:
         return aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
 
     # ------------------------------------------------------------------
-    # 2. Server-Side Cross-Tabulation & Spatial Inconsistency Mapping
+    # 2. Cross-Tabulation & Spatial Inconsistency Mapping (GEE Server)
     # ------------------------------------------------------------------
-    def cross_tabulate(
-        self,
-        past_map: ee.Image,
-        future_map: ee.Image,
-        consistency_matrix: Any,
+    def cross_tabulate(self, past_map: ee.Image, current_map: ee.Image, consistency_matrix: Any,
         aoi: Any,
         scale: int = 30,
         class_names: Optional[Any] = None,
         class_ids: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """
-        Compute transition cross-tabulation between ``past_map`` and ``future_map``
+        Compute transition cross-tabulation between ``past_map`` and ``current_map``
         in Google Earth Engine and build spatial inconsistency masks.
         """
         ensure_ee_initialized()
@@ -355,10 +352,9 @@ class consistency_analysis:
         binary_matrix = validated['binary_matrix']
         name_map = extract_class_name_map(class_names)
         multiplier = self._compute_multiplier(sorted_ids)
-
         past_cls = past_map.select('classification').toInt()
-        future_cls = future_map.select('classification').toInt()
-        code_img = past_cls.multiply(multiplier).add(future_cls).rename('transition_code')
+        current_cls = current_map.select('classification').toInt()
+        code_img = past_cls.multiply(multiplier).add(current_cls).rename('transition_code')
 
         geom = self._extract_aoi_geometry(aoi)
         if geom is None:
@@ -490,14 +486,14 @@ class consistency_analysis:
     def _apply_rules_override(
         base_past_cls: ee.Image,
         orig_past_cls: ee.Image,
-        future_cls: ee.Image,
+        current_cls: ee.Image,
         rules: Dict[Tuple[int, int], int],
         multiplier: int,
     ) -> ee.Image:
         """Override pixels matching explicit `(from_id, to_id) -> target_id` rules."""
         if not rules:
             return base_past_cls
-        orig_code = orig_past_cls.multiply(multiplier).add(future_cls)
+        orig_code = orig_past_cls.multiply(multiplier).add(current_cls)
         from_codes = [fid * multiplier + tid for (fid, tid) in rules.keys()]
         targets = [int(t) for t in rules.values()]
         rule_hit = orig_code.remap(from_codes, targets, -999999)
@@ -506,7 +502,7 @@ class consistency_analysis:
     def _run_hmm_anchored_pair(
         self,
         past_map: ee.Image,
-        future_map: ee.Image,
+        current_map: ee.Image,
         prob_bands: Sequence[str],
         validated_matrix: Dict[str, Any],
         probability_scale: float,
@@ -514,7 +510,7 @@ class consistency_analysis:
         spatial_weight: float,
     ) -> ee.Image:
         """
-        Transition-constrained MAP inference holding ``future_map`` fixed.
+        Transition-constrained MAP inference holding ``current_map`` fixed.
 
         For each pixel with future class $c_j$, finds $c_i$ maximizing
         $\\log P_0(c_i) [+ \\alpha \\cdot \\text{neigh}_0(c_i)] + \\log W_{i, j}$,
@@ -526,7 +522,7 @@ class consistency_analysis:
         k = len(sorted_ids)
         log_T = self._log_transition_matrix(weight_matrix, sorted_ids)
 
-        future_cls = future_map.select('classification').toInt()
+        current_cls = current_map.select('classification').toInt()
         emit_log = self._emission_log_probs(
             soft_image=past_map,
             prob_bands=prob_bands,
@@ -536,9 +532,9 @@ class consistency_analysis:
             class_ids=sorted_ids,
         )
 
-        # For each candidate past state i, remap future_cls -> T[i][future_state]
+        # For each candidate past state i, remap current_cls -> T[i][current_state]
         trans_bands = [
-            future_cls.remap(sorted_ids, log_T[i], _FORBIDDEN_LOG_PENALTY)
+            current_cls.remap(sorted_ids, log_T[i], _FORBIDDEN_LOG_PENALTY)
             for i in range(k)
         ]
         trans_img = ee.Image.cat(trans_bands)
@@ -547,14 +543,14 @@ class consistency_analysis:
         best_idx = total_scores.toArray().arrayArgmax().arrayGet(0)
         decoded_cls = best_idx.remap(list(range(k)), sorted_ids).toInt()
 
-        # Guard: if a future class has zero allowed incoming transitions, keep future_cls
+        # Guard: if a current class has zero allowed incoming transitions, keep current_cls
         col_has_allowed = [
             1 if any(binary_matrix[fid][tid] for fid in sorted_ids) else 0
             for tid in sorted_ids
         ]
-        has_allowed_img = future_cls.remap(sorted_ids, col_has_allowed, 0)
-        return decoded_cls.where(has_allowed_img.eq(0), future_cls).toInt().rename('classification')
-
+        has_allowed_img = current_cls.remap(sorted_ids, col_has_allowed, 0)
+        return decoded_cls.where(has_allowed_img.eq(0), current_cls).toInt().rename('classification')
+    #viterbi is use to correct sequencial maps
     def _run_viterbi_sequence(
         self,
         soft_maps: Sequence[ee.Image],
@@ -626,11 +622,11 @@ class consistency_analysis:
             idx_img.remap(list(range(k)), sorted_ids).toInt().rename('classification')
             for idx_img in decoded_indices
         ]
-
+    #direct reclassification functions
     def _run_rule_reclassify_pair(
         self,
         past_map: ee.Image,
-        future_map: ee.Image,
+        current_map: ee.Image,
         validated_matrix: Dict[str, Any],
         multiplier: int,
         rules: Dict[Tuple[int, int], int],
@@ -648,8 +644,8 @@ class consistency_analysis:
         selected_set = set(tuple(p) for p in selected_transitions) if selected_transitions else None
 
         past_cls = past_map.select('classification').toInt()
-        future_cls = future_map.select('classification').toInt()
-        code_img = past_cls.multiply(multiplier).add(future_cls)
+        current_cls = current_map.select('classification').toInt()
+        code_img = past_cls.multiply(multiplier).add(current_cls)
 
         from_codes: List[int] = []
         target_ids: List[int] = []
@@ -676,7 +672,7 @@ class consistency_analysis:
         self,
         orig_past: ee.Image,
         corr_past: ee.Image,
-        future_cls: ee.Image,
+        current_cls: ee.Image,
         binary_matrix: Dict[int, Dict[int, bool]],
         sorted_ids: Sequence[int],
         multiplier: int,
@@ -686,7 +682,7 @@ class consistency_analysis:
         """Compute `(corrected_pixel_count, remaining_inconsistent_count)` via GEE reduceRegion."""
         changed = corr_past.select('classification').neq(orig_past.select('classification'))
         corr_code = corr_past.select('classification').toInt().multiply(multiplier).add(
-            future_cls.select('classification').toInt()
+            current_cls.select('classification').toInt()
         )
         forbidden_codes = [
             fid * multiplier + tid
@@ -714,11 +710,315 @@ class consistency_analysis:
         return int(round(float(sums.get('changed', 0) or 0))), int(
             round(float(sums.get('remaining', 0) or 0))
         )
+    #function to compute the rank of the probability of the corrected class
+    #user can find the rank of the corrected class in the probability distribution of the soft classification
+    @staticmethod
+    def _compute_prob_rank_image(
+        soft_image: ee.Image,
+        corr_img: ee.Image,
+        prob_bands: Sequence[str],
+        sorted_ids: Sequence[int],
+        changed_mask: ee.Image,
+    ) -> ee.Image:
+        """
+        Compute the 1-based RF probability rank (`1..K`) of the chosen corrected class
+        at every pixel masked by ``changed_mask`` (lazy server-side DAG, 0 RPCs).
+        """
+        corr_cls = corr_img.select('classification').toInt()
+        chosen_prob = ee.Image.constant(0).toFloat()
+        for cid, bname in zip(sorted_ids, prob_bands):
+            chosen_prob = chosen_prob.add(
+                corr_cls.eq(int(cid)).multiply(soft_image.select(bname).toFloat())
+            )
+        rank_img = ee.Image.constant(1).toInt()
+        for bname in prob_bands:
+            rank_img = rank_img.add(soft_image.select(bname).toFloat().gt(chosen_prob).toInt())
+        return rank_img.updateMask(changed_mask).rename('prob_rank')
 
-    def correct_inconsistencies(
+    @staticmethod
+    def _decode_reclassification_histogram(
+        hist: Any,
+        multiplier: int,
+        rank_stride: int,
+        scale: int,
+        class_names: Optional[Any] = None,
+    ) -> pd.DataFrame:
+        """
+        Decode a `(orig, corr, curr, rank)` histogram into an Option B audit DataFrame
+        (one row per `(original -> corrected | current)` with `mean_prob_rank` and `top_prob_rank`).
+        """
+        cols = [
+            'original_id',
+            'original_name',
+            'corrected_id',
+            'corrected_name',
+            'current_id',
+            'current_name',
+            'pixel_count',
+            'area_ha',
+            'pct_of_corrected',
+            'mean_prob_rank',
+            'top_prob_rank',
+        ]
+        if not isinstance(hist, dict) or not hist:
+            return pd.DataFrame(columns=cols)
+
+        m_sq = multiplier * multiplier
+        grouped: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+        total_changed = 0
+
+        for raw_code, raw_cnt in hist.items():
+            cnt = int(round(float(raw_cnt)))
+            if cnt <= 0:
+                continue
+            code_int = int(float(raw_code))
+            if rank_stride > 1:
+                rank_val = code_int % rank_stride
+                trip_code = code_int // rank_stride
+            else:
+                rank_val = 0
+                trip_code = code_int
+
+            orig_id = trip_code // m_sq
+            rem = trip_code % m_sq
+            corr_id = rem // multiplier
+            curr_id = rem % multiplier
+            key = (orig_id, corr_id, curr_id)
+            total_changed += cnt
+
+            entry = grouped.setdefault(key, {'pixel_count': 0, 'rank_counts': {}})
+            entry['pixel_count'] += cnt
+            if rank_val > 0:
+                entry['rank_counts'][rank_val] = entry['rank_counts'].get(rank_val, 0) + cnt
+
+        if not grouped:
+            return pd.DataFrame(columns=cols)
+
+        name_map = extract_class_name_map(class_names)
+        pixel_area_ha = (float(scale) * float(scale)) / 10000.0
+        rows: List[Dict[str, Any]] = []
+
+        for (orig_id, corr_id, curr_id), info in grouped.items():
+            cnt = info['pixel_count']
+            rc = info['rank_counts']
+            if rc:
+                rank_total = sum(rc.values())
+                mean_rank: Optional[float] = round(
+                    sum(r * c for r, c in rc.items()) / rank_total, 2
+                )
+                top_rank: Optional[int] = int(max(rc.items(), key=lambda kv: (kv[1], -kv[0]))[0])
+            else:
+                mean_rank = None
+                top_rank = None
+
+            rows.append({
+                'original_id': orig_id,
+                'original_name': name_map.get(orig_id, f'Class {orig_id}'),
+                'corrected_id': corr_id,
+                'corrected_name': name_map.get(corr_id, f'Class {corr_id}'),
+                'current_id': curr_id,
+                'current_name': name_map.get(curr_id, f'Class {curr_id}'),
+                'pixel_count': cnt,
+                'area_ha': round(cnt * pixel_area_ha, 4),
+                'pct_of_corrected': round((cnt / total_changed) * 100.0, 2) if total_changed > 0 else 0.0,
+                'mean_prob_rank': mean_rank,
+                'top_prob_rank': top_rank,
+            })
+
+        return (
+            pd.DataFrame(rows, columns=cols)
+            .sort_values('pixel_count', ascending=False)
+            .reset_index(drop=True)
+        )
+
+    def _build_reclass_code_image(
         self,
-        past_map: ee.Image,
-        future_map: ee.Image,
+        orig_img: ee.Image,
+        corr_img: ee.Image,
+        context_img: ee.Image,
+        multiplier: int,
+        rank_stride: int,
+        prob_rank_img: Optional[ee.Image] = None,
+    ) -> ee.Image:
+        """Build masked composite integer code encoding `(orig, corr, curr[, rank])`."""
+        orig_cls = orig_img.select('classification').toInt()
+        corr_cls = corr_img.select('classification').toInt()
+        ctx_cls = context_img.select('classification').toInt()
+        changed_mask = corr_cls.neq(orig_cls).selfMask()
+
+        m_sq = multiplier * multiplier
+        trip = orig_cls.multiply(m_sq).add(corr_cls.multiply(multiplier)).add(ctx_cls)
+        if rank_stride > 1 and prob_rank_img is not None:
+            code = trip.multiply(rank_stride).add(prob_rank_img.toInt())
+        elif rank_stride > 1:
+            code = trip.multiply(rank_stride)
+        else:
+            code = trip
+        return code.updateMask(changed_mask).rename('reclass_code')
+
+    def _summarize_reclassifications(
+        self,
+        orig_img: ee.Image,
+        corr_img: ee.Image,
+        context_img: ee.Image,
+        multiplier: int,
+        geom: ee.Geometry,
+        scale: int,
+        class_names: Optional[Any] = None,
+        prob_rank_img: Optional[ee.Image] = None,
+        rank_stride: int = 1,
+    ) -> pd.DataFrame:
+        """
+        Compute a server-side audit table of every `(original -> corrected | current)`
+        reclassification performed on pixels where `corr_img != orig_img`, including
+        `mean_prob_rank` and `top_prob_rank` when ``prob_rank_img`` is provided.
+        """
+        eff_stride = rank_stride if prob_rank_img is not None else 1
+        reclass_code = self._build_reclass_code_image(
+            orig_img=orig_img,
+            corr_img=corr_img,
+            context_img=context_img,
+            multiplier=multiplier,
+            rank_stride=eff_stride,
+            prob_rank_img=prob_rank_img,
+        )
+        raw_hist = reclass_code.reduceRegion(
+            reducer=ee.Reducer.frequencyHistogram(),
+            geometry=geom,
+            scale=scale,
+            maxPixels=1e13, # type: ignore
+            tileScale=4,
+        ).getInfo() or {}
+        hist = raw_hist.get('reclass_code') if isinstance(raw_hist, dict) else None
+        return self._decode_reclassification_histogram(
+            hist=hist,
+            multiplier=multiplier,
+            rank_stride=eff_stride,
+            scale=scale,
+            class_names=class_names,
+        )
+
+    def _summarize_correction_bundle(
+        self,
+        orig_past: ee.Image,
+        corr_past: ee.Image,
+        current_cls: ee.Image,
+        binary_matrix: Dict[int, Dict[int, bool]],
+        sorted_ids: Sequence[int],
+        multiplier: int,
+        geom: ee.Geometry,
+        scale: int,
+        class_names: Optional[Any] = None,
+        prob_rank_img: Optional[ee.Image] = None,
+        orig_future: Optional[ee.Image] = None,
+        corr_future: Optional[ee.Image] = None,
+        future_prob_rank_img: Optional[ee.Image] = None,
+    ) -> Tuple[int, int, pd.DataFrame, Optional[pd.DataFrame]]:
+        """
+        Bundle correction counts (`changed`, `remaining`) and reclassification
+        histograms (including `prob_rank`) into a **single** `ee.Dictionary.getInfo()`
+        RPC to minimize EECU consumption.
+        """
+        changed = corr_past.select('classification').neq(orig_past.select('classification'))
+        corr_code = corr_past.select('classification').toInt().multiply(multiplier).add(
+            current_cls.select('classification').toInt()
+        )
+        forbidden_codes = [
+            fid * multiplier + tid
+            for fid in sorted_ids
+            for tid in sorted_ids
+            if not binary_matrix[fid][tid]
+        ]
+        if forbidden_codes:
+            rem_inconsistent = corr_code.remap(forbidden_codes, [1] * len(forbidden_codes), 0)
+        else:
+            rem_inconsistent = ee.Image.constant(0)
+
+        combined = ee.Image.cat([
+            changed.rename('changed').toInt(),
+            rem_inconsistent.rename('remaining').toInt(),
+        ])
+        counts_dict = combined.reduceRegion(
+            reducer=ee.Reducer.sum(),
+            geometry=geom,
+            scale=scale,
+            maxPixels=1e13, # type: ignore
+            tileScale=4,
+        )
+
+        rank_stride = max(100, 10 ** len(str(len(sorted_ids) + 1))) if prob_rank_img is not None else 1
+        reclass_code = self._build_reclass_code_image(
+            orig_img=orig_past,
+            corr_img=corr_past,
+            context_img=current_cls,
+            multiplier=multiplier,
+            rank_stride=rank_stride,
+            prob_rank_img=prob_rank_img,
+        )
+        reclass_dict = reclass_code.reduceRegion(
+            reducer=ee.Reducer.frequencyHistogram(),
+            geometry=geom,
+            scale=scale,
+            maxPixels=1e13, # type: ignore
+            tileScale=4,
+        )
+
+        bundle_payload: Dict[str, Any] = {
+            'counts': counts_dict,
+            'reclass': reclass_dict,
+        }
+        fut_stride = 1
+        if orig_future is not None and corr_future is not None:
+            fut_stride = max(100, 10 ** len(str(len(sorted_ids) + 1))) if future_prob_rank_img is not None else 1
+            fut_reclass_code = self._build_reclass_code_image(
+                orig_img=orig_future,
+                corr_img=corr_future,
+                context_img=corr_past,
+                multiplier=multiplier,
+                rank_stride=fut_stride,
+                prob_rank_img=future_prob_rank_img,
+            )
+            bundle_payload['current_reclass'] = fut_reclass_code.reduceRegion(
+                reducer=ee.Reducer.frequencyHistogram(),
+                geometry=geom,
+                scale=scale,
+                maxPixels=1e13, # type: ignore
+                tileScale=4,
+            )
+
+        info = ee.Dictionary(bundle_payload).getInfo() or {}
+        sums = info.get('counts') or {}
+        changed_cnt = int(round(float(sums.get('changed', 0) or 0)))
+        remaining_cnt = int(round(float(sums.get('remaining', 0) or 0)))
+
+        raw_hist = (info.get('reclass') or {}).get('reclass_code') if isinstance(info.get('reclass'), dict) else None
+        reclass_df = self._decode_reclassification_histogram(
+            hist=raw_hist,
+            multiplier=multiplier,
+            rank_stride=rank_stride,
+            scale=scale,
+            class_names=class_names,
+        )
+
+        curr_reclass_df: Optional[pd.DataFrame] = None
+        if orig_future is not None and corr_future is not None:
+            raw_fut_hist = (
+                (info.get('current_reclass') or {}).get('reclass_code')
+                if isinstance(info.get('current_reclass'), dict)
+                else None
+            )
+            curr_reclass_df = self._decode_reclassification_histogram(
+                hist=raw_fut_hist,
+                multiplier=multiplier,
+                rank_stride=fut_stride,
+                scale=scale,
+                class_names=class_names,
+            )
+
+        return changed_cnt, remaining_cnt, reclass_df, curr_reclass_df
+    
+    #eliminate impossible transitions between past and current maps
+    def correct_inconsistencies(self, past_map: ee.Image, current_map: ee.Image,
         consistency_matrix: Any,
         aoi: Optional[Any] = None,
         method: str = 'auto',
@@ -736,7 +1036,7 @@ class consistency_analysis:
         compute_stats: bool = True,
     ) -> Dict[str, Any]:
         """
-        Eliminate impossible transitions between ``past_map`` and ``future_map``.
+        Eliminate impossible transitions between ``past_map`` and ``current_map``.
 
         Parameters
         ----------
@@ -746,7 +1046,7 @@ class consistency_analysis:
             ``'auto'`` selects ``'hmm'`` when probability bands are present on ``past_map``,
             and falls back to ``'reclassify'`` otherwise.
         anchor_reference : bool, default=True
-            If True, holds ``future_map`` fixed and corrects ``past_map``.
+            If True, holds ``current_map`` fixed and corrects ``past_map``.
             If False (with ``method='hmm'``), runs joint 2-step Viterbi updating both maps.
         rules : dict, optional
             Explicit ``{(from_id, to_id): target_id}`` rules. Applied directly in
@@ -777,12 +1077,13 @@ class consistency_analysis:
                 "(pass method='reclassify' or 'auto' for hard classification maps)."
             )
 
-        corrected_future_map: Optional[ee.Image] = None
+        corrected_current_map: Optional[ee.Image] = None
+        future_prob_bands: Optional[List[str]] = None
         if method_used == 'hmm':
             if anchor_reference:
                 corrected_past = self._run_hmm_anchored_pair(
                     past_map=past_map,
-                    future_map=future_map,
+                    current_map=current_map,
                     prob_bands=past_prob_bands, # type: ignore
                     validated_matrix=validated,
                     probability_scale=probability_scale,
@@ -791,35 +1092,35 @@ class consistency_analysis:
                 )
             else:
                 future_prob_bands = self._resolve_prob_bands(
-                    future_map, sorted_ids, prob_band_map=prob_band_map, class_names=class_names
+                    current_map, sorted_ids, prob_band_map=prob_band_map, class_names=class_names
                 )
                 if future_prob_bands is None:
                     raise ValueError(
                         "Joint Viterbi (anchor_reference=False) requires soft probability bands on both maps."
                     )
                 decoded = self._run_viterbi_sequence(
-                    soft_maps=[past_map, future_map],
+                    soft_maps=[past_map, current_map],
                     prob_bands_list=[past_prob_bands, future_prob_bands], # type: ignore
                     validated_matrix=validated,
                     probability_scale=probability_scale,
                     spatial_smoothing=spatial_smoothing,
                     spatial_weight=spatial_weight,
                 )
-                corrected_past, corrected_future_map = decoded[0], decoded[1]
+                corrected_past, corrected_current_map = decoded[0], decoded[1]
 
             if norm_rules:
-                ref_for_rule = corrected_future_map if corrected_future_map is not None else future_map
+                ref_for_rule = corrected_current_map if corrected_current_map is not None else current_map
                 corrected_past = self._apply_rules_override(
                     base_past_cls=corrected_past,
                     orig_past_cls=past_map.select('classification').toInt(),
-                    future_cls=ref_for_rule.select('classification').toInt(),
+                    current_cls=ref_for_rule.select('classification').toInt(),
                     rules=norm_rules,
                     multiplier=multiplier,
                 )
         else:
             corrected_past = self._run_rule_reclassify_pair(
                 past_map=past_map,
-                future_map=future_map,
+                current_map=current_map,
                 validated_matrix=validated,
                 multiplier=multiplier,
                 rules=norm_rules,
@@ -827,32 +1128,82 @@ class consistency_analysis:
                 unmatched_policy=unmatched_policy,
             )
 
+        changed_mask = (
+            corrected_past.select('classification')
+            .neq(past_map.select('classification'))
+            .selfMask()
+            .rename('changed_mask')
+        )
+
+        corrected_prob_rank: Optional[ee.Image] = None
+        if past_prob_bands is not None:
+            corrected_prob_rank = self._compute_prob_rank_image(
+                soft_image=past_map,
+                corr_img=corrected_past,
+                prob_bands=past_prob_bands,
+                sorted_ids=sorted_ids,
+                changed_mask=changed_mask,
+            )
+
+        future_prob_rank: Optional[ee.Image] = None
+        if corrected_current_map is not None and future_prob_bands is not None:
+            fut_changed_mask = (
+                corrected_current_map.select('classification')
+                .neq(current_map.select('classification'))
+                .selfMask()
+                .rename('changed_mask')
+            )
+            future_prob_rank = self._compute_prob_rank_image(
+                soft_image=current_map,
+                corr_img=corrected_current_map,
+                prob_bands=future_prob_bands,
+                sorted_ids=sorted_ids,
+                changed_mask=fut_changed_mask,
+            )
+
         corrected_pixel_count: Optional[int] = None
         remaining_inconsistent_count: Optional[int] = None
+        reclassification_summary: Optional[pd.DataFrame] = None
+        current_reclassification_summary: Optional[pd.DataFrame] = None
         geom = self._extract_aoi_geometry(aoi)
         if compute_stats and geom is not None:
-            ref_future = corrected_future_map if corrected_future_map is not None else future_map
-            corrected_pixel_count, remaining_inconsistent_count = self._summarize_correction(
+            ref_future = corrected_current_map if corrected_current_map is not None else current_map
+            (
+                corrected_pixel_count,
+                remaining_inconsistent_count,
+                reclassification_summary,
+                current_reclassification_summary,
+            ) = self._summarize_correction_bundle(
                 orig_past=past_map,
                 corr_past=corrected_past,
-                future_cls=ref_future,
+                current_cls=ref_future,
                 binary_matrix=binary_matrix,
                 sorted_ids=sorted_ids,
                 multiplier=multiplier,
                 geom=geom,
                 scale=scale,
+                class_names=class_names,
+                prob_rank_img=corrected_prob_rank,
+                orig_future=current_map if corrected_current_map is not None else None,
+                corr_future=corrected_current_map,
+                future_prob_rank_img=future_prob_rank,
             )
 
         out: Dict[str, Any] = {
             'corrected_map': corrected_past,
+            'changed_mask': changed_mask,
+            'corrected_prob_rank': corrected_prob_rank,
             'method_used': method_used,
             'anchor_reference': anchor_reference,
             'corrected_pixel_count': corrected_pixel_count,
             'remaining_inconsistent_count': remaining_inconsistent_count,
+            'reclassification_summary': reclassification_summary,
             'class_ids': sorted_ids,
         }
-        if corrected_future_map is not None:
-            out['corrected_future_map'] = corrected_future_map
+        if corrected_current_map is not None:
+            out['corrected_current_map'] = corrected_current_map
+            if current_reclassification_summary is not None:
+                out['current_reclassification_summary'] = current_reclassification_summary
         return out
 
     def correct_multitemporal_sequence(
@@ -931,7 +1282,7 @@ class consistency_analysis:
                         corrected_maps[p_cur] = self._apply_rules_override(
                             base_past_cls=corrected_maps[p_cur],
                             orig_past_cls=maps_by_period[p_cur].select('classification').toInt(),
-                            future_cls=corrected_maps[p_nxt].select('classification').toInt(),
+                            current_cls=corrected_maps[p_nxt].select('classification').toInt(),
                             rules=norm_rules,
                             multiplier=multiplier,
                         )
@@ -945,7 +1296,7 @@ class consistency_analysis:
                         c_cnt, r_cnt = self._summarize_correction(
                             orig_past=maps_by_period[p_cur],
                             corr_past=corrected_maps[p_cur],
-                            future_cls=corrected_maps[p_nxt],
+                            current_cls=corrected_maps[p_nxt],
                             binary_matrix=binary_matrix,
                             sorted_ids=sorted_ids,
                             multiplier=multiplier,
@@ -976,7 +1327,7 @@ class consistency_analysis:
             pb_map = (prob_bands_by_period or {}).get(p_cur)
             res = self.correct_inconsistencies(
                 past_map=maps_by_period[p_cur],
-                future_map=corrected_maps[p_nxt],
+                current_map=corrected_maps[p_nxt],
                 consistency_matrix=validated,
                 aoi=aoi,
                 method=method,
