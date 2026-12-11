@@ -1,8 +1,14 @@
+"""
+Module 2: Classification Scheme Manager 
+
+Provides:
+- Data retrieval and preprocessing (non correction) from Google Earth Engine
+"""
 import pandas as pd
 import random
 from typing import List, Dict, Optional, Any, Tuple
 
-
+#methods for classification scheme manager
 class LULC_Scheme_Manager:
     """
     Class for facilitating land cover classification scheme definition.
@@ -119,7 +125,6 @@ class LULC_Scheme_Manager:
                 return False, f"Class ID {class_id} already exists!"
         
         return True, None
-    #adapted from line 184, but tailored with streamlit compability    
     def add_class(self, class_id: Any, class_name: str, color_code: str) -> Tuple[bool, str]:
         """
         Add or update a class in the classification scheme.
@@ -141,7 +146,7 @@ class LULC_Scheme_Manager:
         # Validate input
         is_valid, error_msg = self.validate_class_input(class_id, class_name)
         if not is_valid:
-            return False, error_msg
+            return False, error_msg # type: ignore
         
         class_id = int(class_id)
         class_name = class_name.strip()

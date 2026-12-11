@@ -7,7 +7,7 @@ classification maps using an independent reference data. Adapted from AcATaMa QG
 from scipy import stats
 import numpy as np
 import ee
-from typing import Dict, List, Tuple, Any, Optional
+from typing import Dict, List, Tuple, Any, Optional, Sequence, Union
 import logging
 import time
 import io
@@ -15,22 +15,14 @@ import zipfile
 import tempfile
 import os
 import geopandas as gpd
+from luma_ge import ensure_ee_initialized
 
-#Earth Engine initialization with fallback
-try:
-    from luma_ge import ensure_ee_initialized
-except ImportError:
-    def ensure_ee_initialized():
-        """Basic Earth Engine initialization fallback."""
-        try:
-            ee.data.getAssetRoots()
-        except Exception:
-            ee.Initialize()
-
+#configure logging for info
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 #Sampling Design
+#sample size calculator class, which is used to calculate the required sample size for each stratum (class) based on the expected accuracy and standard error. 
 class sample_size_calculator:
     """Calculator for reference sample sizes using stratified random sampling.
 
@@ -78,7 +70,7 @@ class sample_size_calculator:
                     reducer=ee.Reducer.frequencyHistogram(),
                     geometry=geometry,
                     scale=30,
-                    maxPixels=1e9,
+                    maxPixels=1000000000,
                     tileScale=4
                 )
 
@@ -306,7 +298,7 @@ class sample_size_calculator:
         not class names.
         """
         geojson = samples.getInfo()
-        gdf = gpd.GeoDataFrame.from_features(geojson['features'])
+        gdf = gpd.GeoDataFrame.from_features(geojson['features']) # type: ignore
         gdf.set_crs(epsg=4326, inplace=True)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -332,8 +324,7 @@ class validation_error_flag:
     All methods are stateless utilities grouped here for organisational clarity
     and future extensibility (e.g. adding per-class error breakdown).
     """
-
-    def __init__(self, class_names: Dict[int, str] = None):
+    def __init__(self, class_names: Dict[int, str] = None): # type: ignore
         """
         Parameters
         ----------
@@ -446,7 +437,7 @@ class thematic_accuracy:
             'overall_accuracy', 'kappa', 'producer_accuracy',
             'user_accuracy', 'f1_scores', 'confusion_matrix'
         ]
-
+    #validate input prior to calculations
     def validate_assessment_inputs(
         self,
         lcmap: ee.Image,
@@ -474,11 +465,11 @@ class thematic_accuracy:
         """
         try:
             band_names = lcmap.bandNames().getInfo()
-            if 'classification' not in band_names:
+            if 'classification' not in band_names: # type: ignore
                 return False, "Land cover map must contain 'classification' band"
 
             properties = validation_data.first().propertyNames().getInfo()
-            if class_property not in properties:
+            if class_property not in properties: # type: ignore
                 return False, f"Class property '{class_property}' not found in validation data"
 
             if not isinstance(scale, (int, float)) or scale <= 0:
@@ -488,7 +479,7 @@ class thematic_accuracy:
 
         except Exception as e:
             return False, f"Validation error: {str(e)}"
-
+    #core: functioon to calculate overall accuracy confidence interval using normal approximation
     def _calculate_confidence_interval(
         self,
         n_correct: int,
@@ -520,7 +511,8 @@ class thematic_accuracy:
         margin = z * se
 
         return max(0.0, p - margin), min(1.0, p + margin)
-
+    #note: EE did not have built-in F1-score metric
+    #manual calculattion of F1 score for each class based on producer and user accuracy
     def _calculate_f1_scores(
         self,
         producer_accuracy: List[float],
@@ -544,7 +536,7 @@ class thematic_accuracy:
             2 * (pa * ua) / (pa + ua) if (pa + ua) > 0 else 0.0
             for pa, ua in zip(producer_accuracy, user_accuracy)
         ]
-
+    #retrieve the confusion matrix and extract relevant metrics from it
     def _extract_confusion_matrix_data(
         self,
         confusion_matrix: ee.ConfusionMatrix
@@ -592,7 +584,7 @@ class thematic_accuracy:
 
         except Exception as e:
             raise RuntimeError(f"Failed to extract confusion matrix data: {str(e)}")
-
+    #core: function to run the accuracy assessment using the validation data and the classified map
     def run_accuracy_assessment(
         self,
         lcmap: ee.Image,
@@ -633,21 +625,19 @@ class thematic_accuracy:
                 properties=[class_property],
                 scale=scale,
                 geometries=False,
-                tileScale=4
-            )
-
+                tileScale=4)
+            #build confusion matrix
             confusion_matrix = validation_sample.errorMatrix(class_property, 'classification')
             cm_data = self._extract_confusion_matrix_data(confusion_matrix)
-
             n_correct = int(np.trace(np.array(cm_data['cm_array'])))
             n_total = int(np.sum(np.array(cm_data['cm_array'])))
             ci_lower, ci_upper = self._calculate_confidence_interval(n_correct, n_total, confidence)
-
+            #calculate f1 scores
             f1_scores = self._calculate_f1_scores(
                 cm_data['producers_accuracy'],
                 cm_data['user_accuracy']
             )
-
+            #return relevant metrics
             return True, {
                 'overall_accuracy': cm_data['overall_accuracy'],
                 'kappa': cm_data['kappa'],
@@ -668,6 +658,8 @@ class thematic_accuracy:
             return False, {"error": error_msg}
 
     @staticmethod
+    #since original value are in decimal
+    #this function multiply by 100
     def format_accuracy_summary(results: Dict[str, Any]) -> Dict[str, str]:
         """Format accuracy results for display.
 
@@ -692,4 +684,167 @@ class thematic_accuracy:
                 f"{results['overall_accuracy_ci'][1]*100:.2f}%"
             ),
             'sample_size': str(results['n_total'])
+        }
+    #core function to run the accuracy assessment across multiple mapping periods
+    #will be used in multitemporal analysis code
+    def run_multitemporal_assessment(
+        self,
+        maps_by_period: Dict[str, ee.Image],
+        validation_by_period: Dict[str, Optional[ee.FeatureCollection]],
+        class_property: Union[str, Dict[str, str]] = 'class_id',
+        scale: int = 30,
+        confidence: float = 0.95,
+        required_periods: Optional[Sequence[str]] = None,
+        period_order: Optional[Sequence[str]] = None,
+        landcover_df: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        Run thematic accuracy assessment across multiple mapping periods.
+
+        Enforces ``required_periods`` (e.g. ``['baseline']``) while treating any
+        additional periods without validation data as optional (recorded in
+        ``'skipped_periods'``). ``class_property`` may be a single shared property
+        name or a per-period mapping ``{period_label: property_name}``. Each assessed
+        period returns the exact ``(success, results_dict)`` tuple produced by
+        ``run_accuracy_assessment()``.
+        """
+        if period_order is None:
+            period_order = list(maps_by_period.keys())
+        else:
+            period_order = list(period_order)
+
+        required = list(required_periods) if required_periods else []
+        for req in required:
+            if req not in maps_by_period:
+                raise ValueError(f"Required period '{req}' is missing from maps_by_period.")
+            if req not in validation_by_period or validation_by_period[req] is None:
+                raise ValueError(f"Ground truth validation data is required for period '{req}'.")
+
+        per_period: Dict[str, Tuple[bool, Dict[str, Any]]] = {}
+        assessed_periods: List[str] = []
+        skipped_periods: List[str] = []
+
+        default_prop = (
+            next((v for v in class_property.values() if v), 'class_id')
+            if isinstance(class_property, dict)
+            else class_property
+        )
+
+        for label in period_order:
+            val_src = (validation_by_period or {}).get(label)
+            if val_src is None:
+                skipped_periods.append(label)
+                continue
+            if isinstance(val_src, gpd.GeoDataFrame) and val_src.empty:
+                skipped_periods.append(label)
+                continue
+
+            period_prop = (
+                class_property.get(label, default_prop)
+                if isinstance(class_property, dict)
+                else class_property
+            )
+
+            if isinstance(val_src, ee.FeatureCollection):
+                val_fc = val_src
+                if landcover_df is not None:
+                    try:
+                        props = list(val_fc.first().propertyNames().getInfo() or [])
+                        if props and period_prop not in props:
+                            from .sample_data import detect_matching_class_field
+                            detected = detect_matching_class_field(
+                                val_fc, landcover_df, use_class_ids=True, available_props=props
+                            )
+                            if detected:
+                                logger.warning(
+                                    f"Validation period '{label}' is missing class_property '{period_prop}'; "
+                                    f"auto-detected '{detected}'."
+                                )
+                                period_prop = detected
+                    except Exception:
+                        pass
+            elif isinstance(val_src, gpd.GeoDataFrame) and hasattr(val_src, 'geometry'):
+                from .input_utils import EE_converter
+                if period_prop not in val_src.columns and landcover_df is not None:
+                    from .sample_data import detect_matching_class_field
+                    detected = detect_matching_class_field(val_src, landcover_df, use_class_ids=True)
+                    if detected:
+                        logger.warning(
+                            f"Validation period '{label}' is missing class_property '{period_prop}'; "
+                            f"auto-detected '{detected}'."
+                        )
+                        period_prop = detected
+                cols = [c for c in (period_prop, 'geometry') if c in val_src.columns]
+                sub_gdf = val_src[cols] if 'geometry' in cols and period_prop in cols else val_src
+                val_fc = EE_converter(verbose=False).convert_roi_gdf(sub_gdf)
+            elif isinstance(val_src, str):
+                if val_src.lower().endswith(('.shp', '.geojson', '.gpkg', '.kml')):
+                    from .input_utils import EE_converter
+                    gdf = gpd.read_file(val_src)
+                    if period_prop not in gdf.columns and landcover_df is not None:
+                        from .sample_data import detect_matching_class_field
+                        detected = detect_matching_class_field(gdf, landcover_df, use_class_ids=True)
+                        if detected:
+                            logger.warning(
+                                f"Validation period '{label}' is missing class_property '{period_prop}'; "
+                                f"auto-detected '{detected}'."
+                            )
+                            period_prop = detected
+                    val_fc = EE_converter(verbose=False).convert_roi_gdf(gdf)
+                else:
+                    val_fc = ee.FeatureCollection(val_src)
+            else:
+                val_fc = val_src
+
+            success, res = self.run_accuracy_assessment(
+                lcmap=maps_by_period[label],
+                validation_data=val_fc,
+                class_property=period_prop,
+                scale=scale,
+                confidence=confidence,
+            )
+            per_period[label] = (success, res)
+            assessed_periods.append(label)
+
+        return {
+            'per_period': per_period,
+            'assessed_periods': assessed_periods,
+            'skipped_periods': skipped_periods,
+        }
+
+    @staticmethod
+    def compare_accuracy(
+        raw_results: Dict[str, Any],
+        corrected_results: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Compare thematic accuracy metrics before (raw) and after post-classification
+        consistency correction.
+        """
+        if 'error' in raw_results or 'error' in corrected_results:
+            raise ValueError("Cannot compare accuracy when either assessment contains an error.")
+
+        oa_raw = float(raw_results['overall_accuracy'])
+        oa_corr = float(corrected_results['overall_accuracy'])
+        kappa_raw = float(raw_results['kappa'])
+        kappa_corr = float(corrected_results['kappa'])
+
+        f1_raw = list(raw_results.get('f1_scores', []))
+        f1_corr = list(corrected_results.get('f1_scores', []))
+        f1_deltas = [
+            float(c) - float(r)
+            for r, c in zip(f1_raw, f1_corr)
+        ]
+
+        return {
+            'oa_raw': oa_raw,
+            'oa_corrected': oa_corr,
+            'oa_delta': oa_corr - oa_raw,
+            'kappa_raw': kappa_raw,
+            'kappa_corrected': kappa_corr,
+            'kappa_delta': kappa_corr - kappa_raw,
+            'n_total': int(corrected_results.get('n_total', raw_results.get('n_total', 0))),
+            'n_correct_raw': int(raw_results.get('n_correct', 0)),
+            'n_correct_corrected': int(corrected_results.get('n_correct', 0)),
+            'per_class_f1_delta': f1_deltas,
         }
