@@ -36,11 +36,11 @@ class get_sar_data:
     and JAXA/ALOS/PALSAR/YEARLY/SAR_EPOCH (v2: 2007-2010, 2015-2024), with nearest-year fallback
     for the 2011-2014 mission gap or years beyond coverage.
     """
-
+    #define valid years for PALSAR v1 and v2 collections
     PALSAR_V1_YEARS = [2007, 2008, 2009, 2010, 2015, 2016, 2017, 2018, 2019, 2020]
     PALSAR_EPOCH_YEARS = [2007, 2008, 2009, 2010, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]
     ALL_AVAILABLE_PALSAR_YEARS = sorted(list(set(PALSAR_V1_YEARS + PALSAR_EPOCH_YEARS)))
-
+    #dictionary of radar datasets with their properties for retrieval and preprocessing
     SAR_DATASETS = {
         "S1_GRD": {
             "collection": "COPERNICUS/S1_GRD",
@@ -101,7 +101,7 @@ class get_sar_data:
         if reducer == "mean":
             return collection.mean()
         return collection.median()
-
+    #preprocessing: speckle filtering
     def apply_speckle_filter(self, image: ee.Image, method: str = "focal_median",
                              radius_m: float = 30.0) -> ee.Image:
         """
@@ -143,9 +143,38 @@ class get_sar_data:
 
         return self._power_to_db(filtered).rename(band_names)
 
+    def resample_sar_to_scale(self, image: ee.Image, target_scale: float,
+                              native_projection: Optional[ee.Projection] = None) -> ee.Image:
+        """
+        Resample a dB SAR image to a coarser target spatial resolution (e.g., 10m -> 30m
+        to pair with Landsat) by aggregating in the linear power domain.
+
+        Backscatter is converted to linear power, aggregated with `reduceResolution`
+        (mean reducer, equivalent to spatial multi-looking), reprojected to `target_scale`,
+        and converted back to dB.
+        """
+        if target_scale is None or float(target_scale) <= 0:
+            raise ValueError(f"target_scale must be a positive number, got {target_scale}")
+
+        band_names = image.bandNames()
+        power = self._db_to_power(image)
+        if native_projection is not None:
+            power = power.setDefaultProjection(native_projection)
+            target_crs = native_projection.crs()
+        else:
+            target_crs = "EPSG:4326"
+
+        resampled_power = (
+            power
+            .reduceResolution(reducer=ee.Reducer.mean(), maxPixels=1024)
+            .reproject(crs=target_crs, scale=float(target_scale))
+        )
+        return self._power_to_db(resampled_power).rename(band_names)
+
     # ------------------------------------------------------------------
     # Sentinel-1
     # ------------------------------------------------------------------
+    #preprocesisng: mask border and angle
     def mask_s1_border_and_angle(self, image: ee.Image, min_angle: float = 30.63993,
                                  max_angle: float = 45.23728,
                                  edge_db_floor: float = -35.0) -> ee.Image:
@@ -163,12 +192,13 @@ class get_sar_data:
         return image.select(["VV", "VH"]).updateMask(valid).copyProperties(
             image, ["system:time_start"]
         )
-
+    #core function to retrieve sentinel-1 data
     def get_sentinel1(self, aoi: ee.Geometry, start_date: Union[int, str],
                       end_date: Union[int, str], orbit_pass: str = "BOTH",
                       reducer: str = "median", speckle_filter: str = "focal_median",
                       filter_radius_m: float = 30.0, include_ratio: bool = True,
-                      max_scenes: Optional[int] = None) -> Optional[ee.Image]:
+                      max_scenes: Optional[int] = None,
+                      target_scale: Optional[float] = None) -> Optional[ee.Image]:
         """
         Build a Sentinel-1 backscatter predictor image for [start_date, end_date].
 
@@ -193,12 +223,18 @@ class get_sar_data:
             Whether to add the polarization ratio band.
         max_scenes : int, optional
             Optional cap on the number of scenes used.
+        target_scale : float, optional
+            Target spatial resolution in meters (e.g. 30.0 when pairing with Landsat).
+            When greater than Sentinel-1's native 10m scale, aggregates backscatter in
+            the linear power domain via `reduceResolution` before converting back to dB.
         """
         orbit_pass = str(orbit_pass).upper()
         if orbit_pass not in self.VALID_ORBIT_PASSES:
             raise ValueError(f"Invalid orbit_pass '{orbit_pass}'. Valid: {self.VALID_ORBIT_PASSES}")
         if reducer not in self.VALID_REDUCERS:
             raise ValueError(f"Invalid reducer '{reducer}'. Valid: {self.VALID_REDUCERS}")
+        if target_scale is not None and float(target_scale) <= 0:
+            raise ValueError(f"Invalid target_scale '{target_scale}'. Must be positive.")
 
         cfg = self.SAR_DATASETS["S1_GRD"]
         start = parse_date_input(start_date, True)
@@ -236,6 +272,18 @@ class get_sar_data:
         reduced = self._reduce(masked, reducer)
         filtered = self.apply_speckle_filter(reduced, speckle_filter, filter_radius_m)
 
+        if target_scale is not None and float(target_scale) > cfg["scale"]:
+            native_proj = collection.first().select("VV").projection()
+            filtered = self.resample_sar_to_scale(
+                filtered,
+                target_scale=float(target_scale),
+                native_projection=native_proj,
+            )
+            logger.info(
+                f"Sentinel-1 resampled from {cfg['scale']}m to {float(target_scale):g}m "
+                f"(linear power mean)"
+            )
+
         image = filtered.select(["VV", "VH"]).rename(["S1_VV", "S1_VH"])
         if include_ratio:
             ratio = image.select("S1_VV").subtract(image.select("S1_VH")).rename("S1_VV_VH")
@@ -244,7 +292,7 @@ class get_sar_data:
         return image.clip(aoi).toFloat()
 
     # ------------------------------------------------------------------
-    # ALOS PALSAR / PALSAR-2 (Phase 2)
+    # ALOS PALSAR / PALSAR-2
     # ------------------------------------------------------------------
     def mask_and_calibrate_palsar(self, image: ee.Image,
                                   mask_layover_shadow: bool = True) -> ee.Image:

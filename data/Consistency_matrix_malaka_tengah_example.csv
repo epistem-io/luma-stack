@@ -1,0 +1,12 @@
+﻿ID,From /To,Hutan Lahan Kering,Hutan Mangrove,Jati Monokultur,Kebun Campur,Padang Rumput,Pertanian Lahan Kering,Sawah,Lahan Terbangun,Lahan Terbuka,Tambak,Badan Air
+1,Hutan Lahan Kering,1,0,1,0,1,0,0,0,0,0,0
+2,Hutan Mangrove,0,1,0,0,1,0,0,0,1,1,1
+3,Jati Monokultur,0,0,1,1,1,1,0,0,1,0,0
+4,Kebun Campur,0,0,1,1,1,1,1,1,1,0,0
+5,Padang Rumput,0,0,0,1,1,1,1,1,1,1,0
+6,Pertanian Lahan Kering,0,0,0,1,1,1,1,1,1,0,0
+7,Sawah,0,0,0,1,1,1,1,1,1,0,0
+8,Lahan Terbangun,0,0,0,0,0,0,0,1,1,0,0
+9,Lahan Terbuka,0,0,1,1,1,1,1,1,1,1,0
+10,Tambak,0,0,0,0,0,0,0,0,1,1,1
+11,Badan Air,0,0,0,0,0,0,0,0,1,1,1

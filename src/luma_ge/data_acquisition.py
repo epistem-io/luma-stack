@@ -1,3 +1,10 @@
+"""
+Module 1: Data Acquisition 
+
+Provides:
+- Data retrieval and preprocessing (non correction) from Google Earth Engine
+- Support for handling various satellite image collections. Currently supports Landsat 1-9 and Sentinel-2 datasets.
+"""
 import ee
 from datetime import datetime
 import logging
@@ -59,8 +66,8 @@ def parse_date_input(date_input: Union[int, str], is_start: bool = True) -> str:
 
 #MODULE-LEVEL CONSTANTS
 #Maximum number of images to retrieve from Earth Engine, prevents computation timeout errors for large collections
-MAX_COLLECTION_SIZE = 250
-#Default pixel scale for Landsat imagery (meters), Landsat 4-9: 30m, Landsat 1-3 MSS: 60m
+MAX_COLLECTION_SIZE = 300
+#Default pixel scale for Landsat imagery (meters), Landsat 4-9: 30m, Landsat 1-3 MSS: 60m, Sentinel-2 10/20m
 DEFAULT_COVERAGE_SCALE = 30
 #Maximum pixels for reduce operations. Prevents memory errors on large area computations
 DEFAULT_MAX_PIXELS = 1e9
@@ -180,6 +187,31 @@ class Reflectance_Data:
             'description': 'Sentinel-2 Level-1C Top-of-Atmosphere (Harmonized)',
         }
     }
+    # Roy et al. (2016, RSE 185:57-70) Table 2 Reduced Major Axis (RMA) coefficients
+    # transforming Landsat TM/ETM+ (L4/L5/L7) Surface Reflectance to OLI (L8/L9) SR:
+    #     rho_OLI = slope * rho_ETM + intercept
+    # RMA (Type II regression) is used over Table 2 OLS to avoid OLS attenuation bias
+    # and preserve reflectance variance / spectral index contrast across dark and bright targets.
+    LANDSAT_HARMONIZATION_COEFFICIENTS = {
+        'slopes': {
+            'BLUE': 0.9785,
+            'GREEN': 0.9542,
+            'RED': 0.9825,
+            'NIR': 1.0073,
+            'SWIR1': 1.0171,
+            'SWIR2': 0.9949,
+        },
+        'intercepts': {
+            'BLUE': -0.0095,
+            'GREEN': -0.0016,
+            'RED': -0.0022,
+            'NIR': -0.0021,
+            'SWIR1': -0.0030,
+            'SWIR2': 0.0029,
+        },
+    }
+    # Backwards-compatible alias (deprecated: use LANDSAT_HARMONIZATION_COEFFICIENTS)
+    BRDF_COEFFICIENTS = LANDSAT_HARMONIZATION_COEFFICIENTS
     #Define the thermal datasets. The thermal bands used is from Collection 2 Top-of-atmosphere data 
     #The TOA data provide consistent result and contain minimum missing pixel data
     #Note: Landsat 1-3 MSS sensors did not have thermal bands, so they are excluded
@@ -389,8 +421,7 @@ class Reflectance_Data:
         ``GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED`` collection (e.g. via
         ``linkCollection``).  Pixels whose ``cs_cdf`` value is below
         *threshold* are masked out; all original image properties are
-        preserved.
-        further reading: https://medium.com/google-earth/all-clear-with-cloud-score-bd6ee2e2235e
+        preserved. further reading: https://medium.com/google-earth/all-clear-with-cloud-score-bd6ee2e2235e
 
         Parameters
         ----------
@@ -921,7 +952,7 @@ class Reflectance_Data:
                 initial_collection = toa_sub.merge(sr_sub)
                 collection = initial_collection
 
-            # --- Statistics ---
+            #Sentinel 2 retrieval statistics
             stats_object = Reflectance_Stats()
             initial_stats = stats_object.get_collection_statistics(
                 initial_collection,
@@ -986,8 +1017,7 @@ class Reflectance_Data:
                     "Filtered collection created (use compute_detailed_stats=True for more information)"
                 )
 
-            # Stamp the requested date range so downstream modules (e.g. SAR predictors)
-            # can inherit the Module 1 date selection
+            #Stamp the requested date range so downstream modules (e.g. SAR predictors) can inherit the Module 1 date selection
             collection = collection.set({
                 'query_start_date': str(parse_date_input(start_date, True)),
                 'query_end_date': str(parse_date_input(end_date, False)),
@@ -1232,9 +1262,255 @@ class Reflectance_Data:
             'filtered_collection': filtered_stats,
             'detailed_stats_computed': compute_detailed_stats
         }
+
+    # Cross-Sensor Harmonization (Roy et al. 2016)
+    # Cross-sensor spectral bandpass (SRF) harmonization: Landsat TM/ETM+ -> OLI
+    def apply_landsat_harmonization(self, image: ee.Image, sensor_type: str) -> ee.Image:
+        """
+        Apply Roy et al. (2016, *RSE* 185, 57–70) Table 2 Reduced Major Axis (RMA)
+        cross-sensor spectral bandpass transformation coefficients to harmonize
+        Landsat 4/5/7 TM/ETM+ Surface Reflectance (``BLUE..SWIR2``) into
+        Landsat 8/9 OLI equivalent Surface Reflectance:
+
+            rho_OLI = slope * rho_ETM + intercept
+
+        Notes
+        -----
+        - **Why RMA instead of OLS:** Roy et al. (2016, Table 2) publish both
+          Ordinary Least Squares (OLS) and Reduced Major Axis (RMA) regression
+          functions. OLS assumes zero noise in ETM+ and suffers from attenuation
+          bias (flatter slopes ``0.84–0.90`` with large positive intercepts such as
+          ``+0.0412`` in NIR), which compresses dynamic range and artificially
+          brightens dark land covers (water, dense forest). RMA (Type II regression)
+          accounts for error in both sensors, preserves reflectance variance and
+          vegetation index contrast, and is invertible—making it the standard choice
+          for LULC classification and multi-decadal Landsat time-series workflows.
+        - This corrects **Spectral Response Function (SRF / bandpass)** differences
+          only; for viewing/solar geometry **BRDF** normalization (Roy et al., 2016,
+          *RSE* 176, 255–271), use :class:`luma_ge.imagery_correction.BRDF_Correction`.
+        - For sensors other than ``'L4'``, ``'L5'``, ``'L7'``, returns ``image`` unchanged.
+
+        References
+        ----------
+        Roy, D.P., Kovalskyy, V., Zhang, H.K., Vermote, E.F., Yan, L., Kumar, S.S.
+        & Egorov, A. (2016). Characterization of Landsat-7 to Landsat-8 reflective
+        wavelength and normalized difference vegetation index continuity.
+        *Remote Sensing of Environment*, 185, 57–70.
+        https://doi.org/10.1016/j.rse.2015.12.024
+        """
+        if sensor_type not in ('L4', 'L5', 'L7'):
+            return image
+
+        bands = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
+        slopes = [self.LANDSAT_HARMONIZATION_COEFFICIENTS['slopes'][b] for b in bands]
+        intercepts = [self.LANDSAT_HARMONIZATION_COEFFICIENTS['intercepts'][b] for b in bands]
+
+        slope_img = ee.Image.constant(slopes).rename(bands)
+        itcp_img = ee.Image.constant(intercepts).rename(bands)
+
+        harmonized = (
+            image.select(bands)
+            .multiply(slope_img)
+            .add(itcp_img)
+            .toFloat()
+            .rename(bands)
+        )
+        return ee.Image(
+            image
+            .addBands(harmonized, bands, True)
+            .copyProperties(image, image.propertyNames())
+        )
+    #new function
+    #entry point for multitemporal anlaysis
+    def get_multitemporal_optical_data(
+        self,
+        aoi,
+        periods,
+        harmonize_landsat: bool = True,
+        apply_brdf: bool = False,
+        apply_topo_correction: bool = False,
+        dem: Optional[ee.Image] = None,
+        include_thermal: bool = False,
+        verbose: bool = True,
+        compute_detailed_stats: bool = True,
+    ) -> dict:
+        """
+        Acquire optical image collections across N >= 2 mapping periods.
+
+        Supports any mix of Landsat (`L1_RAW`..`L9_SR`) and Sentinel-2 (`S2_SR`, `S2_TOA`, `S2`).
+        Optionally applies Roy et al. (2016)
+        TM/ETM+ -> OLI spectral adjustment, BRDF c-factor normalization (`BRDF_Correction`),
+        and SCSc topographic correction (`Topographic_Correction`).
+
+        Parameters
+        ----------
+        aoi : ee.Geometry or ee.FeatureCollection
+            Area of interest.
+        periods : dict or list of dict/PeriodConfig
+            Either `{label: {'start_date', 'end_date', 'sensor', 'cloud_cover', ...}}`
+            or a list of period dicts/objects each carrying a `'label'`.
+            Must contain at least 2 distinct periods.
+        harmonize_landsat : bool, optional
+            Apply Roy et al. (2016, *RSE* 185) Table 2 RMA cross-sensor bandpass
+            harmonization to Landsat 4/5/7 SR collections (after BRDF/SCSc).
+            Default `True`.
+        apply_brdf : bool, optional
+            Apply `BRDF_Correction` to Landsat 4-9 and Sentinel-2 collections.
+            Skipped automatically for Landsat 1-3 MSS.
+            Default `False`.
+        apply_topo_correction : bool, optional
+            Apply `Topographic_Correction` (SCSc) to collections (except MSS).
+            Default `False`.
+        dem : ee.Image, optional
+            Custom DEM for topographic correction (defaults to NASADEM).
+        include_thermal : bool, optional
+            Also fetch corresponding Landsat TOA thermal collection when available.
+            Default `False`.
+        verbose : bool, optional
+            Log progress details. Default `True`.
+        compute_detailed_stats : bool, optional
+            Compute detailed collection statistics per period. Default `True`.
+
+        Returns
+        -------
+        dict
+            `{'periods': {label: {...}}, 'period_order': [label, ...]}` sorted
+            chronologically by `(order_index, start_date)`.
+        """
+        if aoi is None:
+            raise ValueError("aoi must not be None.")
+
+        # Normalize periods into a list of dicts
+        normalized = []
+        if isinstance(periods, dict):
+            for idx, (label, cfg) in enumerate(periods.items()):
+                item = dict(cfg) if isinstance(cfg, dict) else vars(cfg).copy()
+                item['label'] = label
+                item.setdefault('order_index', idx)
+                normalized.append(item)
+        elif isinstance(periods, (list, tuple)):
+            for idx, cfg in enumerate(periods):
+                item = dict(cfg) if isinstance(cfg, dict) else vars(cfg).copy()
+                if 'label' not in item or not item['label']:
+                    raise ValueError(f"Period at index {idx} is missing a 'label'.")
+                item.setdefault('order_index', idx)
+                normalized.append(item)
+        else:
+            raise ValueError("periods must be a dict or a list/tuple of period configurations.")
+
+        if len(normalized) < 2:
+            raise ValueError(f"Multitemporal analysis requires at least 2 periods, got {len(normalized)}.")
+
+        labels = [p['label'] for p in normalized]
+        if len(set(labels)) != len(labels):
+            raise ValueError(f"Period labels must be unique, got: {labels}")
+
+        # Sort chronologically by parsed start_date, breaking ties with order_index
+        for p in normalized:
+            p['_parsed_start'] = parse_date_input(p['start_date'], is_start=True)
+            p['_parsed_end'] = parse_date_input(p['end_date'], is_start=False)
+
+        normalized.sort(key=lambda p: (p['_parsed_start'], p.get('order_index', 0)))
+        period_order = [p['label'] for p in normalized]
+
+        brdf_corrector = None
+        topo_corrector = None
+        if apply_brdf or apply_topo_correction:
+            from .imagery_correction import BRDF_Correction, Topographic_Correction
+            if apply_brdf:
+                brdf_corrector = BRDF_Correction(log_level=self.logger.level)
+            if apply_topo_correction:
+                topo_corrector = Topographic_Correction(log_level=self.logger.level)
+
+        results = {}
+        for p in normalized:
+            label = p['label']
+            sensor_key = p.get('sensor') or p.get('optical_data') or 'L8_SR'
+            cloud_cover = p.get('cloud_cover', 30)
+            start_d = p['_parsed_start']
+            end_d = p['_parsed_end']
+            thermal_col = None
+
+            if sensor_key in self.OPTICAL_DATASETS:
+                col, stats = self.get_optical_data(
+                    aoi=aoi,
+                    start_date=start_d,
+                    end_date=end_d,
+                    optical_data=sensor_key,
+                    cloud_cover=cloud_cover,
+                    verbose=verbose,
+                    compute_detailed_stats=compute_detailed_stats,
+                )
+                sensor_code = self.OPTICAL_DATASETS[sensor_key]['sensor']
+                # Textbook physical order (NASA HLS / Poortinga): BRDF -> SCSc Topo -> Cross-sensor bandpass (RMA)
+                if apply_brdf and brdf_corrector is not None and sensor_code in ('L4', 'L5', 'L7', 'L8', 'L9'):
+                    col = brdf_corrector.correct_collection(col, verbose=verbose)
+                if apply_topo_correction and topo_corrector is not None and sensor_code in ('L4', 'L5', 'L7', 'L8', 'L9'):
+                    col = topo_corrector.correct_collection(col, dem=dem, scale=30, verbose=verbose)
+                if harmonize_landsat and sensor_code in ('L4', 'L5', 'L7'):
+                    def _make_harmonize_fn(sc):
+                        return lambda img: self.apply_landsat_harmonization(img, sc)
+
+                    col = col.map(_make_harmonize_fn(sensor_code))
+
+                if include_thermal and self.has_thermal_capability(sensor_key):
+                    thermal_key = sensor_key.replace('_SR', '_TOA')
+                    thermal_col, _ = self.get_thermal_bands(
+                        aoi=aoi,
+                        start_date=start_d,
+                        end_date=end_d,
+                        thermal_data=thermal_key,
+                        cloud_cover=cloud_cover,
+                        verbose=False,
+                        compute_detailed_stats=False,
+                    )
+
+            elif sensor_key in self.S2_DATASETS or sensor_key == 'S2':
+                cs_thresh = p.get('cs_threshold', 0.7)
+                col, stats = self.get_s2_optical_data(
+                    aoi=aoi,
+                    start_date=start_d,
+                    end_date=end_d,
+                    cloud_cover=cloud_cover,
+                    cs_threshold=cs_thresh,
+                    verbose=verbose,
+                    compute_detailed_stats=compute_detailed_stats,
+                )
+                if apply_brdf and brdf_corrector is not None:
+                    col = brdf_corrector.correct_collection(
+                        col, band_list=brdf_corrector.S2_OPTICAL_BANDS, verbose=verbose
+                    )
+                if apply_topo_correction and topo_corrector is not None:
+                    col = topo_corrector.correct_collection(col, dem=dem, scale=10, band_list=topo_corrector.S2_OPTICAL_BANDS, verbose=verbose)
+            else:
+                raise ValueError(
+                    f"Unsupported sensor '{sensor_key}' for period '{label}'. "
+                    f"Supported: {list(self.OPTICAL_DATASETS.keys()) + list(self.S2_DATASETS.keys())}"
+                )
+
+            if hasattr(col, 'set'):
+                col = col.set({
+                    'query_start_date': str(start_d),
+                    'query_end_date': str(end_d),
+                })
+
+            results[label] = {
+                'collection': col,
+                'thermal_collection': thermal_col,
+                'stats': stats,
+                'sensor': sensor_key,
+                'start_date': start_d,
+                'end_date': end_d,
+                'cloud_cover': cloud_cover,
+            }
+
+        return {
+            'periods': results,
+            'period_order': period_order,
+        }
 class Reflectance_Stats:
     """
-    Class for fetching image collection statistics
+    Core methods for fetching image collection statistics and reporting
     """
     def __init__(self, log_level=logging.INFO):
         """
@@ -1750,10 +2026,10 @@ class final_Image:
     #thus when median composite is used cloud get 'remove' from the final image
     #adjust scale if needed
     def get_temporal_composite(self, collection, aoi, reducer='median', calculate_coverage=False,
-                              coverage_scale=30, sharpen: bool = False, verbose=True):
+                              coverage_scale=30, sharpen: bool = False, verbose=True,
+                              return_image_only: bool = False):
         """
         Create a temporal composite from image collection using specified reducer.
-        Output is always clipped to the AOI.
         
         Parameters
         ----------
@@ -1799,9 +2075,7 @@ class final_Image:
         >>> s2_col, _ = Reflectance_Data().get_s2_optical_data(aoi, 2022, 2023)
         >>> sharpened = image_processor.get_temporal_composite(s2_col, aoi, sharpen=True)
         >>> # With coverage calculation
-        >>> result = image_processor.get_temporal_composite(
-        ...     collection, aoi, reducer='median', calculate_coverage=True
-        ... )
+        >>> result = image_processor.get_temporal_composite(collection, aoi, reducer='median', calculate_coverage=True)
         >>> composite = result['image']
         >>> coverage = result['coverage']
         """
@@ -1879,7 +2153,7 @@ class final_Image:
             end_date_str = end_date.getInfo()
             self.logger.info(f"Composite created from {start_date_str} to {end_date_str}")
 
-        # --- Optional HPF sharpening (Sentinel-2 only) ---
+        #HPF Sharpening for Sentinel-2 
         if sharpen:
             s2_bands = ['RED_EDGE1', 'RED_EDGE2', 'RED_EDGE3', 'RED_EDGE4', 'SWIR1', 'SWIR2']
             band_names = composite.bandNames().getInfo()
@@ -1904,12 +2178,391 @@ class final_Image:
             coverage_stats = self.calculate_data_coverage(
                 composite, aoi, scale=coverage_scale, verbose=verbose
             )
-        
+
+        if return_image_only:
+            return composite
+
         return {
             'image': composite,
             'metadata': metadata,
             'coverage': coverage_stats
         }
+
+    #CDF Histogram Matching & Multitemporal Composite Harmonization
+    #multitemporal analysis function: histogram matching
+    def histogram_match(self, source_image: ee.Image, reference_image: ee.Image, 
+                        region, bands: Optional[List[str]] = None, scale: int = 30, max_buckets: int = 256,
+    ) -> ee.Image:
+        """
+        Perform server-side piecewise-linear Cumulative Distribution Function (CDF)
+        histogram matching of ``source_image`` onto ``reference_image`` within ``region``.
+
+        Uses a single ``reduceRegion(ee.Reducer.histogram())`` call per image across
+        all target ``bands`` (avoiding per-band network or aggregation loops) and
+        maps each source band through ``interpolate(src_vals, src_cdf)`` followed by
+        ``interpolate(ref_cdf, ref_vals)``.
+
+        Parameters
+        ----------
+        source_image : ee.Image
+            Historical or target composite image to be radiometrically matched.
+        reference_image : ee.Image
+            Baseline/reference composite image defining the target radiometric distribution.
+        region : ee.Geometry or ee.FeatureCollection
+            Area of interest over which histograms are computed.
+        bands : list of str, optional
+            Optical bands to histogram-match. If None, defaults to
+            `['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']`.
+        scale : int, optional
+            Sampling scale in meters for histogram computation. Default `30`.
+        max_buckets : int, optional
+            Maximum histogram bins. Default `256`.
+
+        Returns
+        -------
+        ee.Image
+            ``source_image`` with ``bands`` replaced by their histogram-matched
+            counterparts and all non-matched bands & properties preserved.
+        Reference
+        https://developers.google.com/earth-engine/tutorials/community/histogram-matching
+        """
+        if bands is None:
+            bands = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
+
+        if not bands:
+            return source_image
+
+        geometry = region.geometry() if isinstance(region, ee.FeatureCollection) else region
+
+        src_hist_dict = source_image.select(bands).reduceRegion(
+            reducer=ee.Reducer.histogram(maxBuckets=max_buckets),
+            geometry=geometry,
+            scale=scale,
+            maxPixels=DEFAULT_MAX_PIXELS,
+            bestEffort=True,
+            tileScale=DEFAULT_TILE_SCALE,
+        )
+        ref_hist_dict = reference_image.select(bands).reduceRegion(
+            reducer=ee.Reducer.histogram(maxBuckets=max_buckets),
+            geometry=geometry,
+            scale=scale,
+            maxPixels=DEFAULT_MAX_PIXELS,
+            bestEffort=True,
+            tileScale=DEFAULT_TILE_SCALE,
+        )
+
+        default_hist = ee.Dictionary({
+            'bucketMeans': [0.0, 1.0],
+            'histogram': [1.0, 1.0],
+        })
+
+        def _extract_vals_and_cdf(hist_dict: ee.Dictionary, band_name: str):
+            raw_hist = ee.Dictionary(
+                ee.List([hist_dict.get(band_name), default_hist]).reduce(ee.Reducer.firstNonNull())
+            )
+            means = ee.List(
+                ee.List([raw_hist.get('bucketMeans'), [0.0, 1.0]]).reduce(ee.Reducer.firstNonNull())
+            )
+            counts_list = ee.List(
+                ee.List([raw_hist.get('histogram'), [1.0, 1.0]]).reduce(ee.Reducer.firstNonNull())
+            )
+            # Enforce at least 2 bins and strictly positive counts (1e-6 floor)
+            # so cumulative sum is strictly monotonic for ee.Image.interpolate()
+            safe_means = ee.List(ee.Algorithms.If(means.size().gte(2), means, [0.0, 1.0]))
+            safe_counts = ee.List(ee.Algorithms.If(counts_list.size().gte(2), counts_list, [1.0, 1.0]))
+
+            counts_arr = ee.Array(safe_counts).max(1e-6)
+            cum_arr = counts_arr.accum(0)
+            total = cum_arr.get([-1]).max(1e-6)
+            cdf_list = cum_arr.divide(total).toList()
+            return safe_means, cdf_list
+
+        matched_bands = []
+        for band in bands:
+            src_vals, src_cdf = _extract_vals_and_cdf(src_hist_dict, band)
+            ref_vals, ref_cdf = _extract_vals_and_cdf(ref_hist_dict, band)
+
+            matched = (
+                source_image.select(band)
+                .interpolate(src_vals, src_cdf, 'clamp')
+                .interpolate(ref_cdf, ref_vals, 'clamp')
+                .toFloat()
+                .rename(band)
+            )
+            matched_bands.append(matched)
+
+        matched_stack = ee.Image.cat(matched_bands)
+        return ee.Image(
+            source_image
+            .addBands(matched_stack.select(bands), bands, True)
+            .copyProperties(source_image, source_image.propertyNames())
+        )
+
+    @staticmethod
+    def _expected_bands_for_sensor(sensor_key: Optional[str]) -> Optional[List[str]]:
+        """Return known standardized optical band names for a sensor key."""
+        if sensor_key in ('L8_SR', 'L9_SR'):
+            return ['AEROSOL', 'BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
+        if sensor_key in ('L4_SR', 'L5_SR', 'L7_SR'):
+            return ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2']
+        if sensor_key in ('S2_SR', 'S2_TOA', 'S2'):
+            return [
+                'BLUE', 'GREEN', 'RED', 'RED_EDGE1', 'RED_EDGE2',
+                'RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2',
+            ]
+        if sensor_key in ('L1_RAW', 'L2_RAW', 'L3_RAW'):
+            return ['GREEN', 'RED', 'NIR1', 'NIR2']
+        return None
+    #multitemporal analysis function: batch process composites
+    def get_multitemporal_composites(self, collections_by_period: dict, aoi,
+        reference_period: str = 'baseline', #use for histogram macthing reference 
+        reducer: str = 'median', #median reducer for both
+        drop_aerosol: bool = True, #drop aerosol from landsat 8/9, not usefull for older sensor
+        harmonize_sensors: bool = True, 
+        histogram_match: bool = True,
+        radiometric_matching: Optional[str] = None,
+        pif_metric: str = 'sid',
+        pif_percentile: float = 10.0,
+        scale: int = 30,
+        max_buckets: int = 256,
+        sharpen_s2: bool = False,
+        calculate_coverage: bool = False,
+        coverage_scale: int = 30, #change to 10m/20m for sentinel
+        verbose: bool = True,
+    ) -> dict:
+        """
+        Build, harmonize, and optionally histogram-match temporal composites across
+        N >= 2 mapping periods.
+
+        Cross-sensor harmonization steps performed when ``harmonize_sensors=True``:
+        1. Drops ``'AEROSOL'`` from Landsat 8/9 composites when ``drop_aerosol=True``.
+        2. Scales ``S2_SR`` composites (`0-10000` DN) to `[0, 1]` surface reflectance
+           when paired with reflectance-scaled datasets (Landsat SR, `S2_TOA`).
+        3. Aliases Landsat 1-3 MSS ``'NIR2'`` (0.8-1.1 um) -> ``'NIR'`` when paired
+           with non-MSS sensors.
+        4. Computes the ordered ``common_bands`` intersection across all periods and
+           selects ``common_bands`` on every period's composite.
+        5. When ``histogram_match=True``, matches all common optical bands of each
+           non-reference period's composite onto ``reference_period`` within ``aoi``.
+        """
+        # Unwrap output of get_multitemporal_optical_data() if passed directly
+        if 'periods' in collections_by_period and isinstance(collections_by_period['periods'], dict):
+            period_order = collections_by_period.get(
+                'period_order', list(collections_by_period['periods'].keys())
+            )
+            period_entries = collections_by_period['periods']
+        else:
+            period_entries = collections_by_period
+            period_order = list(period_entries.keys())
+
+        if len(period_order) < 2:
+            raise ValueError(
+                f"get_multitemporal_composites requires at least 2 periods, got {len(period_order)}."
+            )
+
+        if reference_period not in period_entries:
+            fallback_ref = period_order[-1]
+            self.logger.warning(
+                f"reference_period '{reference_period}' not found in periods {period_order}; "
+                f"defaulting to '{fallback_ref}'."
+            )
+            reference_period = fallback_ref
+
+        geometry = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+
+        raw_composites = {}
+        metadata_by_period = {}
+        coverage_by_period = {}
+        sensor_by_period = {}
+        bands_by_period = {}
+
+        #Detect whether any non-MSS or reflectance-scaled sensor is in the mix
+        for label in period_order:
+            entry = period_entries[label]
+            if isinstance(entry, dict) and 'collection' in entry:
+                sensor_by_period[label] = entry.get('sensor')
+            else:
+                sensor_by_period[label] = None
+
+        has_non_mss = any(s not in ('L1_RAW', 'L2_RAW', 'L3_RAW') for s in sensor_by_period.values() if s is not None)
+        has_reflectance_sensor = any(
+            s in ('L4_SR', 'L5_SR', 'L7_SR', 'L8_SR', 'L9_SR', 'S2_TOA')
+            for s in sensor_by_period.values() if s is not None
+        )
+
+        for label in period_order:
+            entry = period_entries[label]
+            if isinstance(entry, dict) and 'collection' in entry:
+                col = entry['collection']
+                thermal_col = entry.get('thermal_collection')
+                sensor_key = entry.get('sensor')
+            else:
+                col = entry
+                thermal_col = None
+                sensor_key = None
+
+            comp_res = self.get_temporal_composite(
+                collection=col,
+                aoi=aoi,
+                reducer=reducer,
+                calculate_coverage=calculate_coverage,
+                coverage_scale=coverage_scale,
+                sharpen=sharpen_s2,
+                verbose=verbose,
+            )
+            comp_img = comp_res['image'] # type: ignore
+
+            # Scale S2_SR DN (0-10000) to [0, 1] reflectance when harmonized with SR datasets
+            if harmonize_sensors and sensor_key in ('S2_SR', 'S2') and (has_reflectance_sensor or histogram_match or (radiometric_matching in ('cdf', 'pif'))):
+                comp_img = ee.Image(
+                    comp_img.multiply(0.0001).toFloat().copyProperties(comp_img, comp_img.propertyNames())
+                )
+
+            expected_bands = self._expected_bands_for_sensor(sensor_key)
+            if expected_bands is None:
+                expected_bands = list(comp_img.bandNames().getInfo()) # type: ignore
+            else:
+                expected_bands = list(expected_bands)
+
+            # Drop AEROSOL band in multitemporal stacks
+            if drop_aerosol and 'AEROSOL' in expected_bands:
+                expected_bands = [b for b in expected_bands if b != 'AEROSOL']
+                comp_img = comp_img.select(expected_bands)
+
+            # Alias MSS NIR2 -> NIR when paired with non-MSS sensors
+            if harmonize_sensors and sensor_key in ('L1_RAW', 'L2_RAW', 'L3_RAW') and has_non_mss:
+                if 'NIR2' in expected_bands and 'NIR' not in expected_bands:
+                    nir_alias = comp_img.select(['NIR2'], ['NIR'])
+                    comp_img = comp_img.addBands(nir_alias)
+                    expected_bands.append('NIR')
+
+            # Attach thermal median if provided
+            if thermal_col is not None:
+                thermal_median = thermal_col.median().clip(geometry).rename('THERMAL')
+                comp_img = comp_img.addBands(thermal_median)
+                if 'THERMAL' not in expected_bands:
+                    expected_bands.append('THERMAL')
+
+            raw_composites[label] = comp_img.toFloat()
+            metadata_by_period[label] = comp_res['metadata'] # type: ignore
+            coverage_by_period[label] = comp_res['coverage'] # type: ignore
+            bands_by_period[label] = expected_bands
+
+        # Compute canonical ordered common band intersection across all periods
+        canonical_order = [
+            'BLUE', 'GREEN', 'RED', 'RED_EDGE1', 'RED_EDGE2',
+            'RED_EDGE3', 'NIR', 'RED_EDGE4', 'SWIR1', 'SWIR2',
+            'NIR1', 'NIR2', 'THERMAL',
+        ]
+        common_set = set(bands_by_period[period_order[0]])
+        for label in period_order[1:]:
+            common_set &= set(bands_by_period[label])
+
+        common_bands = [b for b in canonical_order if b in common_set]
+        for b in bands_by_period[period_order[0]]:
+            if b in common_set and b not in common_bands:
+                common_bands.append(b)
+
+        if harmonize_sensors and not common_bands:
+            raise ValueError(
+                f"No common optical bands found across periods: {bands_by_period}"
+            )
+
+        harmonized_composites = {}
+        for label in period_order:
+            img = raw_composites[label]
+            if harmonize_sensors and common_bands:
+                img = img.select(common_bands)
+            harmonized_composites[label] = img
+
+        # Resolve relative radiometric matching mode ('cdf', 'pif', or 'none')
+        if radiometric_matching is not None:
+            rm_mode = str(radiometric_matching).strip().lower()
+            if rm_mode not in ('cdf', 'pif', 'none'):
+                raise ValueError(
+                    f"Unsupported radiometric_matching '{radiometric_matching}'. Expected 'cdf', 'pif', or 'none'."
+                )
+        else:
+            rm_mode = 'cdf' if histogram_match else 'none'
+
+        if rm_mode in ('cdf', 'pif'):
+            ref_img = harmonized_composites[reference_period]
+            match_bands = [b for b in common_bands if b != 'THERMAL']
+            pif_norm = None
+            if rm_mode == 'pif':
+                from .imagery_correction import PIF_Normalization
+                pif_norm = PIF_Normalization(log_level=self.logger.level)
+            for label in period_order:
+                if label == reference_period:
+                    continue
+                if rm_mode == 'cdf':
+                    harmonized_composites[label] = self.histogram_match(
+                        source_image=harmonized_composites[label],
+                        reference_image=ref_img,
+                        region=geometry,
+                        bands=match_bands,
+                        scale=scale,
+                        max_buckets=max_buckets,
+                    )
+                else:
+                    assert pif_norm is not None
+                    harmonized_composites[label] = pif_norm.normalize_image(
+                        source_image=harmonized_composites[label],
+                        reference_image=ref_img,
+                        region=geometry,
+                        bands=match_bands,
+                        metric=pif_metric,
+                        pif_percentile=pif_percentile,
+                        scale=scale,
+                        verbose=verbose,
+                    )
+
+        return {
+            'composites': harmonized_composites,
+            'raw_composites': raw_composites,
+            'metadata': metadata_by_period,
+            'coverage': coverage_by_period,
+            'common_bands': common_bands,
+            'reference_period': reference_period,
+            'period_order': period_order,
+            'histogram_matched': rm_mode == 'cdf',
+            'radiometric_matching': rm_mode,
+        }
+    #wrapper for landtrendr temporal segmentation
+    def get_landtrendr_composites(self, aoi, periods, reference_period: str = 'baseline', 
+                                  driver_index: str = 'NBR',
+        min_years: int = 6,
+        seasonal_window=None,
+        cloud_cover: float = 40.0,
+        reducer: str = 'median',
+        apply_brdf: bool = False,
+        apply_topo_correction: bool = False,
+        dem=None,
+        lt_params=None,
+        lt_image=None,
+        segmentation_mode: str = 'ftv',
+        verbose: bool = True,
+    ) -> dict:
+        """Thin Module 1 entry point delegating to ``LandTrendr_fit``."""
+        from .temporal_segmentation import LandTrendr_fit
+        compositor = LandTrendr_fit(log_level=self.logger.level)
+        return compositor.generate_multitemporal_composites(
+            aoi=aoi,
+            periods=periods,
+            reference_period=reference_period,
+            driver_index=driver_index,
+            min_years=min_years,
+            seasonal_window=seasonal_window,
+            cloud_cover=cloud_cover,
+            reducer=reducer,
+            apply_brdf=apply_brdf,
+            apply_topo_correction=apply_topo_correction,
+            dem=dem,
+            lt_params=lt_params,
+            lt_image=lt_image,
+            segmentation_mode=segmentation_mode,
+            verbose=verbose,
+        )
 #Class helper for managing visualization parameters and band combinations originally
 class Vis_Params:
     """
@@ -1994,11 +2647,7 @@ class Vis_Params:
         return cls.BAND_COMBINATIONS[combination_name].copy()
     #static method since it does not interact with class level variables and is a utility function for building custom visualization parameters
     @staticmethod
-    def build_custom_vis_params(
-        bands: list,
-        min_val: float = 0.0,
-        max_val: float = 0.4,
-        gamma=1.0
+    def build_custom_vis_params(bands: list, min_val: float = 0.0, max_val: float = 0.4, gamma=1.0
     ) -> dict:
         """Build a visualization parameter dict for a custom band selection.
 
