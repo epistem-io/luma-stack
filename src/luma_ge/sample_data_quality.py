@@ -17,7 +17,6 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.manifold import TSNE
 from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score, silhouette_samples
-from .ee_config import ensure_ee_initialized
 
 # Do not initialize Earth Engine at import time. Initialize when classes are instantiated.
 # Module 4: Region of Interest Separability Analysis
