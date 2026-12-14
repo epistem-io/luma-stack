@@ -556,14 +556,15 @@ class TestPhase4ClassificationAndAccuracy:
     ):
         from luma_ge.predictor import PredictorCalculation, predictor_catalog
 
-        # 1. check_multitemporal_availability marks VV unavailable for Landsat periods, while HH is available
+        # 1. check_multitemporal_availability marks VV unavailable for pre-2014 Landsat period (historical=2010),
+        #    while baseline (2024 Landsat) supports 30m-resampled Sentinel-1 and HH is available for both
         avail_2010 = predictor_catalog.check_multitemporal_availability({
             "historical": {"start_date": 2010, "end_date": 2010, "sensor": "L5_SR"},
             "baseline": {"start_date": 2024, "end_date": 2024, "sensor": "L8_SR"},
         })
         assert avail_2010["NDVI"]["available"] is True
         assert avail_2010["VV"]["available"] is False
-        assert avail_2010["VV"]["unavailable_periods"] == ["historical", "baseline"]
+        assert avail_2010["VV"]["unavailable_periods"] == ["historical"]
         assert avail_2010["HH"]["available"] is True
 
         # 2. When both periods are >= 2015 with Sentinel, VV is available
