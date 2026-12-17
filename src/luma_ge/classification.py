@@ -237,6 +237,153 @@ def compute_uncertainty_from_arrays(
 
     return result
 
+
+def _haversine_distance_m(
+    lon1: float,
+    lat1: float,
+    lons2: np.ndarray,
+    lats2: np.ndarray,
+) -> np.ndarray:
+    """Great-circle distance in meters between ``(lon1, lat1)`` and arrays ``(lons2, lats2)``."""
+    earth_radius_m = 6371008.8
+    lon1_r = math.radians(lon1)
+    lat1_r = math.radians(lat1)
+    lons2_r = np.radians(lons2)
+    lats2_r = np.radians(lats2)
+    dlon = lons2_r - lon1_r
+    dlat = lats2_r - lat1_r
+    a = np.sin(dlat / 2.0) ** 2 + math.cos(lat1_r) * np.cos(lats2_r) * np.sin(dlon / 2.0) ** 2
+    return 2.0 * earth_radius_m * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+
+def select_spaced_candidates(
+    candidates: Sequence[Dict[str, Any]],
+    n_samples: int = 30,
+    min_distance_m: float = 500.0,
+    strategy: str = 'stratified_uncertainty',
+) -> List[Dict[str, Any]]:
+    """
+    Greedily select spatially separated, high-confusion candidate sample sites.
+
+    Parameters
+    ----------
+    candidates : sequence of dict
+        Each dict must contain ``'lon'``, ``'lat'``, ``'confusion_score'``,
+        and ``'predicted_class'`` (optional fields like ``'runner_up_class'``
+        are preserved).
+    n_samples : int, default=30
+        Maximum number of candidate sites to return.
+    min_distance_m : float, default=500.0
+        Minimum great-circle distance in meters between any two selected sites
+        (EPSG:4326). Set to ``0`` to disable spatial spacing.
+    strategy : {'stratified_uncertainty', 'top_uncertainty'}, default='stratified_uncertainty'
+        - ``'stratified_uncertainty'``: round-robin across predicted classes
+          (highest ``confusion_score`` first within each class) while enforcing
+          ``min_distance_m``, naturally balancing classes and backfilling if a
+          class runs out of spaced candidates.
+        - ``'top_uncertainty'``: strictly greedy by descending ``confusion_score``
+          across all classes while enforcing ``min_distance_m``.
+
+    Returns
+    -------
+    list of dict
+        Copied candidate records (at most ``n_samples``), each annotated with a
+        1-based ``'priority_rank'`` integer.
+    """
+    if n_samples <= 0:
+        raise ValueError(f"n_samples must be positive, got {n_samples}.")
+    if min_distance_m < 0:
+        raise ValueError(f"min_distance_m must be non-negative, got {min_distance_m}.")
+    if strategy not in ('stratified_uncertainty', 'top_uncertainty'):
+        raise ValueError(
+            f"strategy must be 'stratified_uncertainty' or 'top_uncertainty', got '{strategy}'."
+        )
+
+    valid: List[Dict[str, Any]] = []
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        try:
+            lon = float(item['lon'])
+            lat = float(item['lat'])
+            score = float(item['confusion_score'])
+            pred_cls = int(round(float(item['predicted_class'])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(lon) and math.isfinite(lat) and math.isfinite(score)):
+            continue
+        rec = dict(item)
+        rec['lon'] = lon
+        rec['lat'] = lat
+        rec['confusion_score'] = score
+        rec['predicted_class'] = pred_cls
+        valid.append(rec)
+
+    if not valid:
+        return []
+
+    def _sort_key(rec: Dict[str, Any]) -> Tuple[float, float, float, int]:
+        return (-rec['confusion_score'], rec['lat'], rec['lon'], rec['predicted_class'])
+
+    selected: List[Dict[str, Any]] = []
+    selected_lons: List[float] = []
+    selected_lats: List[float] = []
+
+    def _is_far_enough(rec: Dict[str, Any]) -> bool:
+        if min_distance_m <= 0.0 or not selected_lons:
+            return True
+        dists = _haversine_distance_m(
+            rec['lon'],
+            rec['lat'],
+            np.asarray(selected_lons, dtype=np.float64),
+            np.asarray(selected_lats, dtype=np.float64),
+        )
+        return bool(np.all(dists >= min_distance_m))
+
+    def _accept(rec: Dict[str, Any]) -> None:
+        chosen = dict(rec)
+        chosen['priority_rank'] = len(selected) + 1
+        selected.append(chosen)
+        selected_lons.append(rec['lon'])
+        selected_lats.append(rec['lat'])
+
+    if strategy == 'top_uncertainty':
+        for rec in sorted(valid, key=_sort_key):
+            if _is_far_enough(rec):
+                _accept(rec)
+                if len(selected) >= n_samples:
+                    break
+        return selected
+
+    # strategy == 'stratified_uncertainty': round-robin across sorted predicted classes
+    by_class: Dict[int, List[Dict[str, Any]]] = {}
+    for rec in valid:
+        by_class.setdefault(rec['predicted_class'], []).append(rec)
+    for cid in by_class:
+        by_class[cid].sort(key=_sort_key)
+
+    ordered_classes = sorted(by_class.keys())
+    pointers = {cid: 0 for cid in ordered_classes}
+
+    while len(selected) < n_samples:
+        added_in_round = False
+        for cid in ordered_classes:
+            if len(selected) >= n_samples:
+                break
+            bucket = by_class[cid]
+            ptr = pointers[cid]
+            while ptr < len(bucket) and not _is_far_enough(bucket[ptr]):
+                ptr += 1
+            if ptr < len(bucket):
+                _accept(bucket[ptr])
+                ptr += 1
+                added_in_round = True
+            pointers[cid] = ptr
+        if not added_in_round:
+            break
+
+    return selected
+
 #core function to perform raster feature extraction and train test split for machine learning tuning
 class FeatureExtraction:
     """
@@ -1048,6 +1195,273 @@ class Generate_LULC:
         summary.sort(key=lambda row: (-row['mean_confusion'], row['class_id']))
         return summary
 
+    def suggest_sample_sites(
+        self,
+        uncertainty_img: ee.Image,
+        classification_img: ee.Image,
+        aoi: Any,
+        scale: int = 30,
+        n_samples: int = 30,
+        min_distance_m: Optional[float] = None,
+        strategy: str = 'stratified_uncertainty',
+        runner_up_img: Optional[ee.Image] = None,
+        uncertainty_band: str = 'confusion',
+        classification_band: str = 'classification',
+        runner_up_band: str = 'runner_up',
+        confusion_threshold: Optional[float] = None,
+        uncertainty_quantile: float = 0.8,
+        class_names: Optional[Any] = None,
+        target_classes: Optional[Sequence[int]] = None,
+        oversample_factor: int = 15,
+        max_candidates: int = 2000,
+        seed: int = 0,
+        tile_scale: int = 4,
+        max_pixels: float = 1e9,
+        return_ee: bool = False,
+    ) -> Any:
+        """
+        Suggest spatially distributed, high-confusion candidate sites for active learning.
+
+        Masks pixels above ``confusion_threshold`` (or the AOI-wide ``uncertainty_quantile``
+        when ``confusion_threshold`` is ``None``), draws a bounded oversampled candidate
+        pool in a single Earth Engine sampling call (``stratifiedSample`` for
+        ``'stratified_uncertainty'``, ``sample`` for ``'top_uncertainty'``), and applies
+        deterministic greedy spatial-spacing and class stratification on the client.
+
+        Parameters
+        ----------
+        uncertainty_img : ee.Image
+            Image containing ``uncertainty_band`` (e.g. ``'confusion'`` in ``0..100``).
+        classification_img : ee.Image
+            Image containing ``classification_band`` (can be the same multi-band
+            image as ``uncertainty_img``).
+        aoi : ee.Geometry or ee.FeatureCollection
+            Area of Interest from which candidate sites are sampled.
+        scale : int, default=30
+            Sampling resolution in meters.
+        n_samples : int, default=30
+            Maximum number of candidate sites to return.
+        min_distance_m : float, optional
+            Minimum great-circle distance (meters) between any two suggested sites.
+            Defaults to ``max(scale * 10, 300)`` meters.
+        strategy : {'stratified_uncertainty', 'top_uncertainty'}, default='stratified_uncertainty'
+            Selection strategy (balanced round-robin across classes vs. global top).
+        runner_up_img : ee.Image, optional
+            Optional image containing ``runner_up_band`` (e.g. ``'runner_up'``).
+            When provided, each site includes ``runner_up_class`` and
+            ``runner_up_class_name``.
+        uncertainty_band : str, default='confusion'
+            Band name holding uncertainty/confusion values.
+        classification_band : str, default='classification'
+            Band name holding predicted categorical class IDs.
+        runner_up_band : str, default='runner_up'
+            Band name holding 2nd-most-likely class IDs.
+        confusion_threshold : float, optional
+            Explicit minimum uncertainty value required for a pixel to be eligible.
+            If ``None``, uses ``uncertainty_quantile`` computed server-side.
+        uncertainty_quantile : float, default=0.8
+            Quantile in ``[0.0, 1.0)`` used when ``confusion_threshold`` is ``None``
+            (e.g., ``0.8`` selects from the top 20% most confused pixels).
+        class_names : dict, pandas.DataFrame, or list of dict, optional
+            Land cover scheme used to attach ``predicted_class_name`` and
+            ``runner_up_class_name``.
+        target_classes : sequence of int, optional
+            Optional subset of predicted class IDs to restrict candidate suggestions to.
+        oversample_factor : int, default=15
+            Multiplier controlling how many raw candidate pixels are drawn before
+            applying ``min_distance_m`` suppression.
+        max_candidates : int, default=2000
+            Upper bound on raw candidate features transferred from Earth Engine.
+        seed : int, default=0
+            Random seed for reproducible Earth Engine sampling.
+        tile_scale : int, default=4
+            ``tileScale`` safeguard for ``reduceRegion`` and sampling calls.
+        max_pixels : float, default=1e9
+            ``maxPixels`` safeguard for quantile ``reduceRegion``.
+        return_ee : bool, default=False
+            When True, returns ``(gdf, ee.FeatureCollection)`` instead of ``gdf``.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame or tuple(geopandas.GeoDataFrame, ee.FeatureCollection)
+            EPSG:4326 point GeoDataFrame with columns:
+            ``['priority_rank', 'predicted_class', 'predicted_class_name',
+            'runner_up_class', 'runner_up_class_name', 'confusion_score', 'geometry']``.
+            Returns an empty GeoDataFrame with the same schema when no pixels match.
+        """
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        if not isinstance(uncertainty_img, ee.Image):
+            raise ValueError("uncertainty_img must be an ee.Image")
+        if not isinstance(classification_img, ee.Image):
+            raise ValueError("classification_img must be an ee.Image")
+        if runner_up_img is not None and not isinstance(runner_up_img, ee.Image):
+            raise ValueError("runner_up_img must be an ee.Image or None")
+        if scale <= 0:
+            raise ValueError(f"scale must be positive, got {scale}.")
+        if n_samples <= 0:
+            raise ValueError(f"n_samples must be positive, got {n_samples}.")
+        if strategy not in ('stratified_uncertainty', 'top_uncertainty'):
+            raise ValueError(
+                f"strategy must be 'stratified_uncertainty' or 'top_uncertainty', got '{strategy}'."
+            )
+        if not (0.0 <= uncertainty_quantile < 1.0):
+            raise ValueError(
+                f"uncertainty_quantile must be in [0.0, 1.0), got {uncertainty_quantile}."
+            )
+        if oversample_factor <= 0:
+            raise ValueError(f"oversample_factor must be positive, got {oversample_factor}.")
+        if max_candidates <= 0:
+            raise ValueError(f"max_candidates must be positive, got {max_candidates}.")
+
+        min_dist = float(max(scale * 10, 300)) if min_distance_m is None else float(min_distance_m)
+        if min_dist < 0:
+            raise ValueError(f"min_distance_m must be non-negative, got {min_dist}.")
+
+        output_cols = [
+            'priority_rank',
+            'predicted_class',
+            'predicted_class_name',
+            'runner_up_class',
+            'runner_up_class_name',
+            'confusion_score',
+        ]
+
+        def _empty_result():
+            empty_gdf = gpd.GeoDataFrame(columns=output_cols, geometry=[], crs='EPSG:4326')
+            if return_ee:
+                return empty_gdf, ee.FeatureCollection([])
+            return empty_gdf
+
+        target_ids: Optional[List[int]] = None
+        if target_classes is not None:
+            target_ids = sorted({int(c) for c in target_classes})
+            if not target_ids:
+                return _empty_result()
+
+        region = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+
+        conf_band = uncertainty_img.select(uncertainty_band).toFloat().rename('confusion_score')
+        cls_band = classification_img.select(classification_band).toInt().rename('predicted_class')
+        stack = conf_band.addBands(cls_band)
+        if runner_up_img is not None:
+            ru_band = runner_up_img.select(runner_up_band).toInt().rename('runner_up_class')
+            stack = stack.addBands(ru_band)
+
+        if confusion_threshold is not None:
+            high_conf_mask = conf_band.gte(float(confusion_threshold))
+        elif uncertainty_quantile > 0.0:
+            pct = float(uncertainty_quantile) * 100.0
+            pct_stats = conf_band.reduceRegion(
+                reducer=ee.Reducer.percentile([pct]),
+                geometry=region,
+                scale=scale,
+                maxPixels=max_pixels,
+                bestEffort=True,
+                tileScale=tile_scale,
+            )
+            raw_val = ee.Algorithms.If(pct_stats.values().size().gt(0), pct_stats.values().get(0), None)
+            threshold_num = ee.Number(ee.Algorithms.If(ee.Algorithms.IsEqual(raw_val, None), 1e9, raw_val))
+            high_conf_mask = conf_band.gte(threshold_num)
+        else:
+            high_conf_mask = conf_band.mask()
+
+        if target_ids is not None:
+            class_mask = cls_band.eq(target_ids[0])
+            for cid in target_ids[1:]:
+                class_mask = class_mask.Or(cls_band.eq(cid))
+            high_conf_mask = high_conf_mask.And(class_mask)
+
+        masked_stack = stack.updateMask(high_conf_mask)
+        pool_size = min(max(int(n_samples) * int(oversample_factor), int(n_samples)), int(max_candidates))
+
+        if strategy == 'stratified_uncertainty':
+            est_classes = len(target_ids) if target_ids is not None else 5
+            per_class_pool = max(1, min(math.ceil(pool_size / max(est_classes, 1)), 250))
+            sampled_fc = masked_stack.stratifiedSample(
+                numPoints=per_class_pool,
+                classBand='predicted_class',
+                region=region,
+                scale=scale,
+                seed=seed,
+                dropNulls=True,
+                geometries=True,
+                tileScale=tile_scale,
+            ).limit(int(max_candidates))
+        else:
+            sampled_fc = masked_stack.sample(
+                region=region,
+                scale=scale,
+                numPixels=pool_size,
+                seed=seed,
+                dropNulls=True,
+                geometries=True,
+                tileScale=tile_scale,
+            )
+
+        raw_fc = sampled_fc.getInfo() or {}
+        features = raw_fc.get('features') or []
+        if not features:
+            return _empty_result()
+
+        candidates: List[Dict[str, Any]] = []
+        for feat in features:
+            if not isinstance(feat, dict):
+                continue
+            geom = feat.get('geometry') or {}
+            coords = geom.get('coordinates') or []
+            props = feat.get('properties') or {}
+            if len(coords) < 2:
+                continue
+            if props.get('predicted_class') is None or props.get('confusion_score') is None:
+                continue
+            raw_ru = props.get('runner_up_class')
+            candidates.append({
+                'lon': float(coords[0]),
+                'lat': float(coords[1]),
+                'predicted_class': int(round(float(props['predicted_class']))),
+                'runner_up_class': int(round(float(raw_ru))) if raw_ru is not None else None,
+                'confusion_score': round(float(props['confusion_score']), 2),
+            })
+
+        selected = select_spaced_candidates(
+            candidates=candidates,
+            n_samples=n_samples,
+            min_distance_m=min_dist,
+            strategy=strategy,
+        )
+        if not selected:
+            return _empty_result()
+
+        name_map = extract_class_name_map(class_names)
+        records: List[Dict[str, Any]] = []
+        geometries: List[Any] = []
+        ee_features: List[Any] = []
+
+        for rec in selected:
+            pred_id = int(rec['predicted_class'])
+            ru_id = rec.get('runner_up_class')
+            row = {
+                'priority_rank': int(rec['priority_rank']),
+                'predicted_class': pred_id,
+                'predicted_class_name': name_map.get(pred_id, f'Class {pred_id}'),
+                'runner_up_class': int(ru_id) if ru_id is not None else None,
+                'runner_up_class_name': (
+                    name_map.get(int(ru_id), f'Class {int(ru_id)}') if ru_id is not None else None
+                ),
+                'confusion_score': float(rec['confusion_score']),
+            }
+            records.append(row)
+            geometries.append(Point(rec['lon'], rec['lat']))
+            if return_ee:
+                ee_features.append(ee.Feature(ee.Geometry.Point([rec['lon'], rec['lat']]), row))
+
+        gdf = gpd.GeoDataFrame(records, geometry=geometries, crs='EPSG:4326')
+        if return_ee:
+            return gdf, ee.FeatureCollection(ee_features)
+        return gdf
+
     def classify_with_model(
         self,
         trained_model: ee.Classifier,
@@ -1427,8 +1841,7 @@ class Generate_LULC:
         ).toInt()
 
         # ---------------------------------
-        # Check class presence in AOI
-        # ---------------------------------
+        #Check class presence in AOI
         histogram_dict = final_map.reduceRegion(
             reducer=ee.Reducer.frequencyHistogram(),
             geometry=classification_map.geometry(),

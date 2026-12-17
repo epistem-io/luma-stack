@@ -190,6 +190,7 @@ _LAZY_EXPORTS = {
     'consistency_analysis': ('post_classification', 'consistency_analysis'),
     'compute_log_loss_from_arrays': ('classification', 'compute_log_loss_from_arrays'),
     'compute_uncertainty_from_arrays': ('classification', 'compute_uncertainty_from_arrays'),
+    'select_spaced_candidates': ('classification', 'select_spaced_candidates'),
     'LandTrendr_fit': ('temporal_segmentation', 'LandTrendr_fit'),
 }
 
@@ -226,5 +227,6 @@ __all__ = [
     'consistency_analysis',
     'compute_log_loss_from_arrays',
     'compute_uncertainty_from_arrays',
+    'select_spaced_candidates',
     'LandTrendr_fit',
 ]
