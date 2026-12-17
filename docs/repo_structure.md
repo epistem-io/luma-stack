@@ -316,7 +316,6 @@ luma-stack/
 │   ├── classification.py                # Module 6: Model Training & LULC Map Generation
 │   │   ├── def extract_class_name_map()
 │   │   ├── def build_prob_band_names()
-│   │   ├── def compute_log_loss_from_arrays()
 │   │   ├── class FeatureExtraction
 │   │   │   ├── def __init__()
 │   │   │   ├── def random_split()

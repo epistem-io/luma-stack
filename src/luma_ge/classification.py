@@ -86,158 +86,8 @@ def build_prob_band_names(
 
     return band_names, cid_to_band
 
-#compuete cross entropy loss from predicted probability 
-def compute_log_loss_from_arrays(
-    y_true: Sequence[int],
-    y_prob: Any,
-    class_ids: Optional[Sequence[int]] = None,
-    eps: float = 1e-6,
-) -> float:
-    """
-    Compute multi-class log loss (cross-entropy) from predicted probability vectors.
-
-    Parameters
-    ----------
-    y_true : sequence of int
-        Ground truth class IDs of length N.
-    y_prob : array-like of shape (N, K)
-        Predicted class probabilities (each row ordered along ``class_ids``).
-        If values appear scaled (row sums > 1.5), rows are normalized by row sum.
-    class_ids : sequence of int, optional
-        Ordered class IDs matching columns of ``y_prob``. Defaults to ``sorted(set(y_true))``.
-    eps : float, default=1e-6
-        Probability clipping threshold to avoid ``log(0)``.
-    """
-    y_true_arr = [int(v) for v in y_true]
-    probs = np.asarray(y_prob, dtype=np.float64)
-    if probs.ndim != 2 or len(y_true_arr) != probs.shape[0]:
-        raise ValueError(
-            f"y_prob shape {probs.shape} does not match len(y_true)={len(y_true_arr)}."
-        )
-    if len(y_true_arr) == 0:
-        raise ValueError("Cannot compute log loss on an empty sample set.")
-
-    ids = [int(c) for c in (class_ids if class_ids is not None else sorted(set(y_true_arr)))]
-    if len(ids) != probs.shape[1]:
-        raise ValueError(
-            f"len(class_ids)={len(ids)} does not match probability columns {probs.shape[1]}."
-        )
-
-    id_to_col = {cid: idx for idx, cid in enumerate(ids)}
-    row_sums = probs.sum(axis=1, keepdims=True)
-    if np.any(row_sums > 1.5):
-        probs = np.divide(probs, np.where(row_sums > 0, row_sums, 1.0))
-
-    total_nll = 0.0
-    for row_idx, cid in enumerate(y_true_arr):
-        if cid not in id_to_col:
-            raise ValueError(f"Ground truth class ID {cid} missing from class_ids {ids}.")
-        p = float(np.clip(probs[row_idx, id_to_col[cid]], eps, 1.0 - eps))
-        total_nll -= float(np.log(p))
-    return total_nll / float(len(y_true_arr))
-
-
-def compute_uncertainty_from_arrays(
-    probs: Any,
-    class_ids: Optional[Sequence[int]] = None,
-    probability_scale: int = 100,
-    include_entropy: bool = False,
-) -> Dict[str, np.ndarray]:
-    """
-    Compute margin-based spatial uncertainty layers from numeric class probability arrays.
-
-    Pure-NumPy counterpart to ``Generate_LULC.compute_uncertainty_layers`` for offline
-    verification, tabular diagnostics, and unit testing.
-
-    Parameters
-    ----------
-    probs : array-like of shape (..., K)
-        Non-negative class probability values along the last axis (either ``[0, 1]``
-        or scaled ``[0, probability_scale]``; normalized row-wise before computing
-        margin and entropy).
-    class_ids : sequence of int, optional
-        Ordered class IDs matching the last axis of ``probs``. Defaults to
-        ``list(range(K))``.
-    probability_scale : int, default=100
-        Output integer scale for ``confidence``, ``confusion``, and ``entropy``.
-    include_entropy : bool, default=False
-        If True, also include normalized Shannon entropy (``'entropy'``).
-
-    Returns
-    -------
-    dict of str -> np.ndarray
-        Keys: ``'classification'``, ``'confidence'``, ``'confusion'``,
-        ``'runner_up'``, and optionally ``'entropy'``.
-    """
-    if probability_scale <= 0:
-        raise ValueError(f"probability_scale must be positive, got {probability_scale}.")
-
-    arr = np.asarray(probs, dtype=np.float64)
-    if arr.ndim < 1 or arr.shape[-1] == 0:
-        raise ValueError(f"probs must have at least 1 class along the last axis, got shape {arr.shape}.")
-
-    num_classes = arr.shape[-1]
-    ids = np.asarray(
-        [int(c) for c in (class_ids if class_ids is not None else range(num_classes))],
-        dtype=np.int32,
-    )
-    if len(ids) != num_classes:
-        raise ValueError(
-            f"len(class_ids)={len(ids)} does not match probability channels {num_classes}."
-        )
-
-    out_dtype = np.uint8 if probability_scale <= 255 else np.int32
-    lead_shape = arr.shape[:-1]
-
-    prob_sum = np.sum(arr, axis=-1, keepdims=True)
-    p_norm = np.divide(arr, np.where(prob_sum > 0.0, prob_sum, 1.0))
-
-    primary_idx = np.argmax(p_norm, axis=-1)
-    classification = ids[primary_idx].astype(np.int32)
-    p1 = np.take_along_axis(p_norm, primary_idx[..., None], axis=-1)[..., 0]
-    confidence = np.clip(
-        np.rint(p1 * probability_scale), 0, probability_scale
-    ).astype(out_dtype)
-
-    if num_classes == 1:
-        runner_up = classification.copy()
-        confusion = np.zeros(lead_shape, dtype=out_dtype)
-    else:
-        idx_grid = np.arange(num_classes).reshape((1,) * len(lead_shape) + (num_classes,))
-        masked = np.where(idx_grid == primary_idx[..., None], -1.0, p_norm)
-        runner_up_idx = np.argmax(masked, axis=-1)
-        runner_up = ids[runner_up_idx].astype(np.int32)
-        p2 = np.maximum(
-            np.take_along_axis(masked, runner_up_idx[..., None], axis=-1)[..., 0],
-            0.0,
-        )
-        margin = p1 - p2
-        confusion = np.clip(
-            np.rint((1.0 - margin) * probability_scale), 0, probability_scale
-        ).astype(out_dtype)
-
-    result: Dict[str, np.ndarray] = {
-        'classification': classification,
-        'confidence': confidence,
-        'confusion': confusion,
-        'runner_up': runner_up,
-    }
-
-    if include_entropy:
-        if num_classes == 1:
-            entropy = np.zeros(lead_shape, dtype=out_dtype)
-        else:
-            safe_p = np.where(p_norm > 0.0, p_norm, 1.0)
-            raw_entropy = -np.sum(p_norm * np.log(safe_p), axis=-1)
-            norm_entropy = np.clip(raw_entropy / math.log(num_classes), 0.0, 1.0)
-            entropy = np.clip(
-                np.rint(norm_entropy * probability_scale), 0, probability_scale
-            ).astype(out_dtype)
-        result['entropy'] = entropy
-
-    return result
-
-
+#compute distance in meters between coordinate point
+#use to generate candidate sample sites
 def _haversine_distance_m(
     lon1: float,
     lat1: float,
@@ -255,12 +105,12 @@ def _haversine_distance_m(
     a = np.sin(dlat / 2.0) ** 2 + math.cos(lat1_r) * np.cos(lats2_r) * np.sin(dlon / 2.0) ** 2
     return 2.0 * earth_radius_m * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
-
+#active learning function, select spaces for candidate sample
 def select_spaced_candidates(
     candidates: Sequence[Dict[str, Any]],
-    n_samples: int = 30,
+    n_samples: int = 50, #maximum samples that will be generated, all class. 
     min_distance_m: float = 500.0,
-    strategy: str = 'stratified_uncertainty',
+    strategy: str = 'stratified_uncertainty', #picks the highest-confusion spaced points within each class.
 ) -> List[Dict[str, Any]]:
     """
     Greedily select spatially separated, high-confusion candidate sample sites.
@@ -347,7 +197,7 @@ def select_spaced_candidates(
         selected_lons.append(rec['lon'])
         selected_lats.append(rec['lat'])
 
-    if strategy == 'top_uncertainty':
+    if strategy == 'top_uncertainty': #purely highest confusion (ignores class balance).
         for rec in sorted(valid, key=_sort_key):
             if _is_far_enough(rec):
                 _accept(rec)
@@ -976,6 +826,7 @@ class Generate_LULC:
         return scaled.rename('entropy')
     
     #main orchestrator for computing spatial accuracy (model confusion)
+    #server side computation 
     def compute_uncertainty_layers(
         self,
         prob_stack: ee.Image,
@@ -1194,7 +1045,7 @@ class Generate_LULC:
 
         summary.sort(key=lambda row: (-row['mean_confusion'], row['class_id']))
         return summary
-
+    #generate suggested sample sites
     def suggest_sample_sites(
         self,
         uncertainty_img: ee.Image,
@@ -1665,11 +1516,8 @@ class Generate_LULC:
             'class_ids': sorted_ids,
         }
 
-    def evaluate_model(
-        self,
-        trained_model,
-        test_data,
-        class_property,
+    #core function to calculate model accuracy / quality
+    def evaluate_model(self, trained_model, test_data, class_property,
         is_multiprobability: bool = False,
         class_ids: Optional[List[int]] = None,
         include_log_loss: bool = False,

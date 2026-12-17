@@ -2,15 +2,13 @@
 
 from collections import OrderedDict
 from unittest.mock import MagicMock, patch
+import math
 import numpy as np
 import pandas as pd
 import pytest
 
 import luma_ge
-from luma_ge.classification import (
-    Generate_LULC,
-    compute_uncertainty_from_arrays,
-)
+from luma_ge.classification import Generate_LULC
 
 
 # ---------------------------------------------------------------------------
@@ -228,95 +226,24 @@ def _patch_fake_ee(mock_ee, shape=(1, 4)):
 
 
 # ---------------------------------------------------------------------------
-# 1. Pure-NumPy mathematical invariants & lazy export tests
-# ---------------------------------------------------------------------------
-
-class TestComputeUncertaintyFromArrays:
-    def test_lazy_package_export_does_not_initialize_ee(self):
-        assert luma_ge.compute_uncertainty_from_arrays is compute_uncertainty_from_arrays
-        assert luma_ge.is_ee_initialized() is False
-
-    def test_standard_pixels_ties_certain_and_uniform(self):
-        # 4 synthetic pixels across 3 non-contiguous class IDs [1, 5, 10]
-        # Pixel 0: [70, 20, 10] -> primary=1, runner_up=5, confidence=70, confusion=50
-        # Pixel 1: [100, 0, 0]  -> primary=1, runner_up=5, confidence=100, confusion=0, entropy=0
-        # Pixel 2: [50, 50, 0]  -> exact tie: primary=1, runner_up=5 (!= primary), confusion=100
-        # Pixel 3: [33, 33, 33] -> uniform: confusion=100, entropy=100
-        probs = np.array([
-            [70, 20, 10],
-            [100, 0, 0],
-            [50, 50, 0],
-            [33, 33, 33],
-        ])
-        out = compute_uncertainty_from_arrays(probs, class_ids=[1, 5, 10], include_entropy=True)
-
-        assert out["classification"].tolist() == [1, 1, 1, 1]
-        assert out["runner_up"].tolist() == [5, 5, 5, 5]
-        assert np.all(out["runner_up"] != out["classification"])
-        assert out["confidence"].tolist() == [70, 100, 50, 33]
-        assert out["confusion"].tolist() == [50, 0, 100, 100]
-        assert out["entropy"][1] == 0
-        assert out["entropy"][3] == 100
-        assert 0 < out["entropy"][0] < 100
-        assert out["confusion"].dtype == np.uint8
-        assert out["entropy"].dtype == np.uint8
-
-    def test_scale_invariance_between_unit_and_percentage_probs(self):
-        p_pct = np.array([[70, 20, 10], [20, 55, 25], [50, 50, 0]])
-        p_unit = p_pct / 100.0
-        out_pct = compute_uncertainty_from_arrays(p_pct, class_ids=[1, 2, 3], include_entropy=True)
-        out_unit = compute_uncertainty_from_arrays(p_unit, class_ids=[1, 2, 3], include_entropy=True)
-
-        for key in ("classification", "runner_up", "confidence", "confusion", "entropy"):
-            np.testing.assert_array_equal(out_pct[key], out_unit[key])
-
-    def test_edge_cases_single_class_binary_zero_probs_and_3d_raster(self):
-        # Single-class (K=1): zero confusion, zero entropy
-        single = compute_uncertainty_from_arrays([[100], [50]], class_ids=[7], include_entropy=True)
-        assert single["classification"].tolist() == [7, 7]
-        assert single["runner_up"].tolist() == [7, 7]
-        assert single["confusion"].tolist() == [0, 0]
-        assert single["entropy"].tolist() == [0, 0]
-
-        # Binary (K=2) + zero-sum vector (no NaN)
-        binary = compute_uncertainty_from_arrays(
-            [[80, 20], [50, 50], [0, 0]], class_ids=[10, 20], include_entropy=True
-        )
-        assert binary["confusion"].tolist() == [40, 100, 100]
-        assert binary["runner_up"].tolist() == [20, 20, 20]
-        assert binary["entropy"].tolist() == [72, 100, 0]
-
-        # 3D (H, W, K) preserves spatial shape
-        grid = np.array([
-            [[90, 10], [50, 50]],
-            [[10, 90], [60, 40]],
-        ])
-        res_3d = compute_uncertainty_from_arrays(grid, class_ids=[1, 2], include_entropy=True)
-        assert res_3d["confusion"].shape == (2, 2)
-        assert res_3d["confusion"].tolist() == [[20, 100], [20, 80]]
-        assert res_3d["runner_up"].tolist() == [[2, 2], [1, 2]]
-
-    def test_validation_errors(self):
-        with pytest.raises(ValueError, match="probability_scale"):
-            compute_uncertainty_from_arrays([[50, 50]], probability_scale=0)
-        with pytest.raises(ValueError, match="does not match"):
-            compute_uncertainty_from_arrays([[50, 50]], class_ids=[1, 2, 3])
-
-
-# ---------------------------------------------------------------------------
-# 2. Server-side GEE graph execution tests for compute_uncertainty_layers
+# 1. Server-side GEE graph execution tests for compute_uncertainty_layers
 # ---------------------------------------------------------------------------
 
 class TestComputeUncertaintyLayersEEGraph:
+    def test_removed_local_helpers_not_exposed_on_package_root(self):
+        assert not hasattr(luma_ge, "compute_uncertainty_from_arrays")
+        assert not hasattr(luma_ge, "compute_log_loss_from_arrays")
+        assert luma_ge.is_ee_initialized() is False
+
     @patch("luma_ge.classification.ee")
-    def test_gee_graph_matches_numpy_reference_including_ties_and_entropy(self, mock_ee):
+    def test_gee_graph_matches_expected_values_including_ties_and_entropy(self, mock_ee):
         _patch_fake_ee(mock_ee, shape=(1, 5))
 
-        # 5 pixels across classes [1, 4, 9]:
-        # px0: [70, 20, 10] -> conf=50, runner_up=4
-        # px1: [100, 0, 0]  -> conf=0,  entropy=0
-        # px2: [50, 50, 0]  -> conf=100, runner_up=4 (!= 1)
-        # px3: [33, 33, 33] -> conf=100, entropy=100
+        # 5 pixels across non-contiguous classes [1, 4, 9]:
+        # px0: [70, 20, 10] -> primary=1, runner_up=4, margin=0.50 -> conf=50
+        # px1: [100, 0, 0]  -> primary=1, runner_up=4, margin=1.00 -> conf=0,   entropy=0
+        # px2: [50, 50, 0]  -> exact tie: primary=1, runner_up=4 (!= 1) -> conf=100
+        # px3: [33, 33, 33] -> uniform -> conf=100, entropy=100
         # px4: [10, 35, 55] -> primary=9, runner_up=4, margin=0.20 -> conf=80
         prob_stack = _FakeEEImage(OrderedDict([
             ("prob_Forest", [[70, 100, 50, 33, 10]]),
@@ -333,20 +260,53 @@ class TestComputeUncertaintyLayersEEGraph:
         )
 
         assert unc_img.band_names == ["confusion", "runner_up", "entropy"]
+        assert unc_img.bands["confusion"].tolist() == [[50.0, 0.0, 100.0, 100.0, 80.0]]
+        assert unc_img.bands["runner_up"].tolist() == [[4.0, 4.0, 4.0, 4.0, 4.0]]
 
-        ref = compute_uncertainty_from_arrays(
-            np.stack([
-                prob_stack.bands["prob_Forest"],
-                prob_stack.bands["prob_Crop"],
-                prob_stack.bands["prob_Urban"],
-            ], axis=-1),
+        def _expected_entropy(vec):
+            s = sum(vec)
+            ps = [v / s for v in vec if v > 0]
+            return round((-sum(p * math.log(p) for p in ps) / math.log(len(vec))) * 100)
+
+        expected_ent = [
+            _expected_entropy([70, 20, 10]),
+            0,
+            _expected_entropy([50, 50, 0]),
+            100,
+            _expected_entropy([10, 35, 55]),
+        ]
+        assert unc_img.bands["entropy"].tolist() == [expected_ent]
+
+        # Scale invariance: 0..1 float stack yields identical confusion/runner_up/entropy
+        unit_stack = _FakeEEImage(OrderedDict([
+            ("prob_Forest", [[0.70, 1.00, 0.50, 1 / 3, 0.10]]),
+            ("prob_Crop", [[0.20, 0.00, 0.50, 1 / 3, 0.35]]),
+            ("prob_Urban", [[0.10, 0.00, 0.00, 1 / 3, 0.55]]),
+        ]))
+        unc_unit = lulc.compute_uncertainty_layers(
+            prob_stack=unit_stack,
             class_ids=[1, 4, 9],
             probability_scale=100,
             include_entropy=True,
         )
-        np.testing.assert_array_equal(unc_img.bands["confusion"].astype(np.uint8), ref["confusion"])
-        np.testing.assert_array_equal(unc_img.bands["runner_up"].astype(np.int32), ref["runner_up"])
-        np.testing.assert_array_equal(unc_img.bands["entropy"].astype(np.uint8), ref["entropy"])
+        for band in ("confusion", "runner_up", "entropy"):
+            np.testing.assert_array_equal(unc_unit.bands[band], unc_img.bands[band])
+
+    @patch("luma_ge.classification.ee")
+    def test_gee_graph_binary_and_zero_probability_edge_cases(self, mock_ee):
+        _patch_fake_ee(mock_ee, shape=(1, 3))
+        prob_stack = _FakeEEImage(OrderedDict([
+            ("prob_A", [[80, 50, 0]]),
+            ("prob_B", [[20, 50, 0]]),
+        ]))
+        unc_img = Generate_LULC().compute_uncertainty_layers(
+            prob_stack=prob_stack,
+            class_ids=[10, 20],
+            include_entropy=True,
+        )
+        assert unc_img.bands["confusion"].tolist() == [[40.0, 100.0, 100.0]]
+        assert unc_img.bands["runner_up"].tolist() == [[20.0, 20.0, 20.0]]
+        assert unc_img.bands["entropy"].tolist() == [[72.0, 100.0, 0.0]]
 
     @patch("luma_ge.classification.ee")
     def test_gee_graph_single_class_edge_case_preserves_mask(self, mock_ee):
