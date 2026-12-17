@@ -118,7 +118,6 @@ from .comparison import (
     plot_change_map,
     plot_class_map,
     plot_top_changes,
-    plot_area_timeseries,
     compute_area_timeseries,
     save_outputs,
 )
@@ -172,7 +171,6 @@ __all__ = [
     'plot_change_map',
     'plot_class_map',
     'plot_top_changes',
-    'plot_area_timeseries',
     'compute_area_timeseries',
     'save_outputs',
     'BRDF_Correction',

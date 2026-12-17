@@ -520,7 +520,8 @@ def _map_axes(
     g: Dict[str, Any],
     colors: List[str],
     labels: List[str],
-    title: str
+    title: str,
+    hide_nodata_legend: bool = False,
 ) -> plt.Figure:
     """Internal plotting utility for categorical raster maps in geographic degrees (EPSG:4326)."""
     dst_crs = CRS.from_epsg(4326)
@@ -560,8 +561,9 @@ def _map_axes(
         interpolation="nearest",
     )
     aoi_ll.boundary.plot(ax=ax, color="black", lw=0.6)
+    legend_items = list(zip(colors[1:], labels[1:])) if hide_nodata_legend else list(zip(colors, labels))
     ax.legend(
-        handles=[Patch(facecolor=c, edgecolor="grey", label=l) for c, l in zip(colors, labels)],
+        handles=[Patch(facecolor=c, edgecolor="grey", label=l) for c, l in legend_items],
         loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8
     )
     ax.set_title(title)
@@ -673,6 +675,9 @@ def plot_class_map(
     )
 
 
+_plot_class_map_fn = plot_class_map
+
+
 def plot_top_changes(
     top: pd.DataFrame,
     lookup: pd.DataFrame,
@@ -697,7 +702,7 @@ def plot_top_changes(
     ax.set_xlabel("Area (ha)")
     t1_str = str(t1_year) if t1_year is not None else "t1"
     t2_str = str(t2_year) if t2_year is not None else "t2"
-    ax.set_title(f"Top 10 LULC changes, {t1_str} to {t2_str} (bar colour = new class)")
+    ax.set_title(f"Top 10 LULC changes, {t1_str} to {t2_str}")
     fig.tight_layout()
     return fig
 
@@ -718,31 +723,6 @@ def compute_area_timeseries(aligned: Dict[str, Any], lookup: pd.DataFrame) -> pd
         df[f"{y}_ha"] = area
         df[f"{y}_pct"] = area / total * 100 if total > 0 else 0.0
     return df
-
-
-def plot_area_timeseries(
-    ts: pd.DataFrame,
-    lookup: pd.DataFrame,
-    years: List[int],
-) -> plt.Figure:
-    """Plot class area trajectories (ha) across multiple years."""
-    colors = dict(zip(lookup["id"], lookup["color"]))
-    fig, ax = plt.subplots(figsize=(10, 6))
-    for _, row in ts.iterrows():
-        cid = int(row["id"])
-        color = colors.get(cid)
-        c = color if isinstance(color, str) and color.startswith("#") else None
-        vals = [row[f"{y}_ha"] for y in years]
-        ax.plot(years, vals, marker="o", linewidth=2, label=row["class"], color=c)
-    ax.set_xticks(years)
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    ax.set_xlabel("Year")
-    ax.set_ylabel("Area (ha)")
-    ax.set_title(f"LULC class area time series, {years[0]} to {years[-1]}")
-    ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
-    fig.tight_layout()
-    return fig
 
 
 def save_outputs(
@@ -948,21 +928,36 @@ class lulc_comparison:
         py1, py2 = self._pair_or_default(y1, y2)
         return plot_change_map(self._get_pair_aligned(py1, py2), py1, py2)
 
+    def _plot_single_class_map(
+        self,
+        cid: int,
+        class_name: Optional[str],
+        py1: int,
+        py2: int,
+    ) -> plt.Figure:
+        if class_name is None:
+            matching = self.lookup.loc[self.lookup["id"] == cid, "name"]
+            class_name = matching.iloc[0] if len(matching) > 0 else f"Class {cid}"
+        return _plot_class_map_fn(self._get_pair_aligned(py1, py2), cid, class_name, py1, py2)
+
     def plot_class_map(
         self,
-        class_id: int,
+        class_id: Union[int, str, Sequence[int]],
         class_name: Optional[str] = None,
         y1: Optional[int] = None,
         y2: Optional[int] = None,
-    ) -> plt.Figure:
-        """Plot persistence/gain/loss map for a specific class ID."""
+    ) -> Union[plt.Figure, Dict[int, plt.Figure]]:
+        """Plot persistence/gain/loss map for a class ID, list of IDs, or 'all'."""
         if self.aligned is None:
             self.align()
-        if class_name is None:
-            matching = self.lookup.loc[self.lookup["id"] == class_id, "name"]
-            class_name = matching.iloc[0] if len(matching) > 0 else f"Class {class_id}"
         py1, py2 = self._pair_or_default(y1, y2)
-        return plot_class_map(self._get_pair_aligned(py1, py2), class_id, class_name, py1, py2)
+        if isinstance(class_id, str) and class_id.lower() == "all":
+            cids = [int(i) for i in self.lookup["id"].tolist()]
+            return {cid: self._plot_single_class_map(cid, None, py1, py2) for cid in cids}
+        if isinstance(class_id, (list, tuple, set)):
+            cids = [int(i) for i in class_id]
+            return {cid: self._plot_single_class_map(cid, None, py1, py2) for cid in cids}
+        return self._plot_single_class_map(int(class_id), class_name, py1, py2)
 
     def plot_top_changes(self, y1: Optional[int] = None, y2: Optional[int] = None) -> plt.Figure:
         """Plot top 10 spatial transition pairs bar chart."""
@@ -970,13 +965,6 @@ class lulc_comparison:
             self.compute_spatial_transitions()
         py1, py2 = self._pair_or_default(y1, y2)
         return plot_top_changes(self._pair_tables(py1, py2)["top10"], self.lookup, py1, py2)
-
-    def plot_area_timeseries(self) -> plt.Figure:
-        """Plot class area trajectories across all years."""
-        if self.tables is None:
-            self.compute_spatial_transitions()
-        ts = self.tables["area_timeseries"] if "area_timeseries" in self.tables else compute_area_timeseries(self.aligned, self.lookup)
-        return plot_area_timeseries(ts, self.lookup, self.years)
 
     def _plot_pair(self, y1: int, y2: int, target_fc: Any, prefix: str = "") -> Dict[str, plt.Figure]:
         gl = self._pair_tables(y1, y2)["gain_loss"]
@@ -990,7 +978,7 @@ class lulc_comparison:
         return figs
 
     def plot_all(self, focus_class_id: Any = None) -> Dict[str, plt.Figure]:
-        """Generate all figures (for 2 years: single set; for 3+ years: timeseries + each pair)."""
+        """Generate all figures (for 2 years: single set; for 3+ years: each pair)."""
         if self.tables is None:
             self.compute_spatial_transitions()
         target_fc = focus_class_id if focus_class_id is not None else self.focus_class_id
@@ -998,7 +986,7 @@ class lulc_comparison:
         if len(self.years) == 2:
             figs = self._plot_pair(self.years[0], self.years[1], target_fc)
         else:
-            figs = {"area_timeseries": self.plot_area_timeseries()}
+            figs = {}
             for y1, y2 in _comparison_pairs(self.years):
                 figs.update(self._plot_pair(y1, y2, target_fc, prefix=f"{y1}_{y2}/"))
 
@@ -1044,10 +1032,6 @@ class lulc_comparison:
                 y2,
             )
 
-        if "area_timeseries" in self.figures:
-            self.figures["area_timeseries"].savefig(
-                os.path.join(target_dir, "area_timeseries.png"), dpi=200, bbox_inches="tight"
-            )
         return summary_xlsx
 
     def run(self, focus_class_id: Any = None, out_dir: Optional[str] = None) -> Dict[str, Any]:
