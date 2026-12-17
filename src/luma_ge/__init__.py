@@ -189,6 +189,7 @@ _LAZY_EXPORTS = {
     'compute_multitemporal_predictors': ('multitemporal', 'compute_multitemporal_predictors'),
     'consistency_analysis': ('post_classification', 'consistency_analysis'),
     'compute_log_loss_from_arrays': ('classification', 'compute_log_loss_from_arrays'),
+    'compute_uncertainty_from_arrays': ('classification', 'compute_uncertainty_from_arrays'),
     'LandTrendr_fit': ('temporal_segmentation', 'LandTrendr_fit'),
 }
 
@@ -224,5 +225,6 @@ __all__ = [
     'compute_multitemporal_predictors',
     'consistency_analysis',
     'compute_log_loss_from_arrays',
+    'compute_uncertainty_from_arrays',
     'LandTrendr_fit',
 ]

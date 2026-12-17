@@ -6,6 +6,7 @@ Provides:
 - Support feature extraction, model training, and model evaluation
 """
 import logging
+import math
 import re
 import pandas as pd
 import numpy as np
@@ -134,6 +135,107 @@ def compute_log_loss_from_arrays(
         p = float(np.clip(probs[row_idx, id_to_col[cid]], eps, 1.0 - eps))
         total_nll -= float(np.log(p))
     return total_nll / float(len(y_true_arr))
+
+
+def compute_uncertainty_from_arrays(
+    probs: Any,
+    class_ids: Optional[Sequence[int]] = None,
+    probability_scale: int = 100,
+    include_entropy: bool = False,
+) -> Dict[str, np.ndarray]:
+    """
+    Compute margin-based spatial uncertainty layers from numeric class probability arrays.
+
+    Pure-NumPy counterpart to ``Generate_LULC.compute_uncertainty_layers`` for offline
+    verification, tabular diagnostics, and unit testing.
+
+    Parameters
+    ----------
+    probs : array-like of shape (..., K)
+        Non-negative class probability values along the last axis (either ``[0, 1]``
+        or scaled ``[0, probability_scale]``; normalized row-wise before computing
+        margin and entropy).
+    class_ids : sequence of int, optional
+        Ordered class IDs matching the last axis of ``probs``. Defaults to
+        ``list(range(K))``.
+    probability_scale : int, default=100
+        Output integer scale for ``confidence``, ``confusion``, and ``entropy``.
+    include_entropy : bool, default=False
+        If True, also include normalized Shannon entropy (``'entropy'``).
+
+    Returns
+    -------
+    dict of str -> np.ndarray
+        Keys: ``'classification'``, ``'confidence'``, ``'confusion'``,
+        ``'runner_up'``, and optionally ``'entropy'``.
+    """
+    if probability_scale <= 0:
+        raise ValueError(f"probability_scale must be positive, got {probability_scale}.")
+
+    arr = np.asarray(probs, dtype=np.float64)
+    if arr.ndim < 1 or arr.shape[-1] == 0:
+        raise ValueError(f"probs must have at least 1 class along the last axis, got shape {arr.shape}.")
+
+    num_classes = arr.shape[-1]
+    ids = np.asarray(
+        [int(c) for c in (class_ids if class_ids is not None else range(num_classes))],
+        dtype=np.int32,
+    )
+    if len(ids) != num_classes:
+        raise ValueError(
+            f"len(class_ids)={len(ids)} does not match probability channels {num_classes}."
+        )
+
+    out_dtype = np.uint8 if probability_scale <= 255 else np.int32
+    lead_shape = arr.shape[:-1]
+
+    prob_sum = np.sum(arr, axis=-1, keepdims=True)
+    p_norm = np.divide(arr, np.where(prob_sum > 0.0, prob_sum, 1.0))
+
+    primary_idx = np.argmax(p_norm, axis=-1)
+    classification = ids[primary_idx].astype(np.int32)
+    p1 = np.take_along_axis(p_norm, primary_idx[..., None], axis=-1)[..., 0]
+    confidence = np.clip(
+        np.rint(p1 * probability_scale), 0, probability_scale
+    ).astype(out_dtype)
+
+    if num_classes == 1:
+        runner_up = classification.copy()
+        confusion = np.zeros(lead_shape, dtype=out_dtype)
+    else:
+        idx_grid = np.arange(num_classes).reshape((1,) * len(lead_shape) + (num_classes,))
+        masked = np.where(idx_grid == primary_idx[..., None], -1.0, p_norm)
+        runner_up_idx = np.argmax(masked, axis=-1)
+        runner_up = ids[runner_up_idx].astype(np.int32)
+        p2 = np.maximum(
+            np.take_along_axis(masked, runner_up_idx[..., None], axis=-1)[..., 0],
+            0.0,
+        )
+        margin = p1 - p2
+        confusion = np.clip(
+            np.rint((1.0 - margin) * probability_scale), 0, probability_scale
+        ).astype(out_dtype)
+
+    result: Dict[str, np.ndarray] = {
+        'classification': classification,
+        'confidence': confidence,
+        'confusion': confusion,
+        'runner_up': runner_up,
+    }
+
+    if include_entropy:
+        if num_classes == 1:
+            entropy = np.zeros(lead_shape, dtype=out_dtype)
+        else:
+            safe_p = np.where(p_norm > 0.0, p_norm, 1.0)
+            raw_entropy = -np.sum(p_norm * np.log(safe_p), axis=-1)
+            norm_entropy = np.clip(raw_entropy / math.log(num_classes), 0.0, 1.0)
+            entropy = np.clip(
+                np.rint(norm_entropy * probability_scale), 0, probability_scale
+            ).astype(out_dtype)
+        result['entropy'] = entropy
+
+    return result
 
 #core function to perform raster feature extraction and train test split for machine learning tuning
 class FeatureExtraction:
@@ -491,7 +593,9 @@ class Generate_LULC:
                                 class_names: Optional[Any] = None,
                                 spatial_smoothing: bool = False,
                                 smoothing_radius: int = 1,
-                                smoothing_sigma: float = 1.0):
+                                smoothing_sigma: float = 1.0,
+                                include_uncertainty: bool = False, #uncertainty / model confusion entry point
+                                include_entropy: bool = False): #shannon entropy confusion map
         """
         Perform soft (probabilistic) multi-class land cover classification.
 
@@ -499,8 +603,8 @@ class Generate_LULC:
         - ``'ovr'`` (default, backwards-compatible): One-vs-Rest binary Random Forest
           classifiers per class (Saah et al., 2020).
         - ``'multiprobability'``: A single Random Forest classifier with
-          ``setOutputMode('MULTIPROBABILITY')``, ideal for fast execution and
-          cross-period Model Transfer.
+          ``setOutputMode('MULTIPROBABILITY')``, ideal for fast execution,
+          spatial uncertainty diagnostics, and cross-period Model Transfer.
 
         Parameters
         ----------
@@ -520,12 +624,19 @@ class Generate_LULC:
             Soft classification engine.
         return_model : bool, default=False
             When True, returns ``(result_image, model_info)``.
+        include_uncertainty : bool, default=False
+            When True (requires ``mode='multiprobability'``), appends margin-based
+            ``'confusion'`` (``100 - (P1 - P2)`` scaled ``0..probability_scale``,
+            higher = more confused) and ``'runner_up'`` (2nd-most-likely class ID).
+        include_entropy : bool, default=False
+            When True (requires ``mode='multiprobability'``), appends normalized
+            Shannon entropy ``'entropy'`` (scaled ``0..probability_scale``).
 
         Returns
         -------
         ee.Image or tuple(ee.Image, dict)
-            Stacked probability bands (`prob_<id>`) plus optional `'classification'`
-            and `'confidence'` bands.
+            Stacked probability bands (`prob_<id>`) plus optional `'classification'`,
+            `'confidence'`, `'confusion'`, `'runner_up'`, and `'entropy'` bands.
         """
         # parameters and input valdiation
         if not isinstance(training_data, ee.FeatureCollection):
@@ -534,6 +645,10 @@ class Generate_LULC:
             raise ValueError("image must be an ee.Image")
         if mode not in ('ovr', 'multiprobability'):
             raise ValueError(f"mode must be 'ovr' or 'multiprobability', got '{mode}'")
+        if mode == 'ovr' and (include_uncertainty or include_entropy):
+            raise ValueError(
+                "include_uncertainty and include_entropy require mode='multiprobability'."
+            )
         #if for some reason var split is not specified, used 
         if v_split is None:
             v_split = ee.Number(image.bandNames().size()).sqrt().ceil()
@@ -571,16 +686,26 @@ class Generate_LULC:
                 spatial_smoothing=spatial_smoothing,
                 smoothing_radius=smoothing_radius,
                 smoothing_sigma=smoothing_sigma,
+                include_uncertainty=include_uncertainty,
+                include_entropy=include_entropy,
             )
             #return the trained model for model transfer process
             if return_model:
-                return stacked, {
+                model_info: Dict[str, Any] = {
                     'model': trained_model,
                     'class_ids': class_ids,
                     'prob_band_names': prob_band_names,
                     'prob_band_map': prob_band_map,
                     'mode': 'multiprobability',
                 }
+                if include_uncertainty or include_entropy:
+                    uncertainty_bands: List[str] = []
+                    if include_uncertainty:
+                        uncertainty_bands.extend(['confusion', 'runner_up'])
+                    if include_entropy:
+                        uncertainty_bands.append('entropy')
+                    model_info['uncertainty_bands'] = uncertainty_bands
+                return stacked, model_info
             return stacked
 
         # Get distinct classes ID from the training data. It should be noted that unique ID should be in integer, since 
@@ -675,6 +800,253 @@ class Generate_LULC:
         if return_model:
             return stacked, {'mode': 'ovr', 'class_list': class_list}
         return stacked
+    #function to compute shannon entropy 
+    def _compute_entropy_band(
+        self,
+        p_norm: ee.Image,
+        num_classes: int,
+        probability_scale: int = 100,
+        mask_source: Optional[ee.Image] = None,
+    ) -> ee.Image:
+        """Compute normalized Shannon entropy (`0..probability_scale`) from normalized probabilities."""
+        if num_classes <= 1:
+            base = ee.Image.constant(0)
+            base = base.byte() if probability_scale <= 255 else base.toInt()
+            if mask_source is not None:
+                base = base.updateMask(mask_source.mask())
+            return base.rename('entropy')
+
+        safe_log = p_norm.where(p_norm.lte(0), 1.0).log()
+        raw_entropy = p_norm.multiply(safe_log).multiply(-1.0).reduce(ee.Reducer.sum())
+        scaled = (
+            raw_entropy
+            .divide(math.log(num_classes))
+            .clamp(0.0, 1.0)
+            .multiply(probability_scale)
+            .round()
+        )
+        scaled = scaled.byte() if probability_scale <= 255 else scaled.toInt()
+        return scaled.rename('entropy')
+    
+    #main orchestrator for computing spatial accuracy (model confusion)
+    def compute_uncertainty_layers(
+        self,
+        prob_stack: ee.Image,
+        class_ids: Sequence[int],
+        probability_scale: int = 100,
+        include_entropy: bool = False,
+    ) -> ee.Image:
+        """
+        Derive spatial uncertainty layers from a multi-class probability stack.
+
+        Builds a pure server-side Earth Engine expression graph 
+        returning a multi-band ``ee.Image`` containing:
+        - ``'confusion'`` (`uint8`, ``0..probability_scale``): margin-based confusion
+          ``round((1 - (P1 - P2)) * probability_scale)``, where ``0`` = completely
+          certain and ``probability_scale`` (default ``100``) = maximally confused
+          (tie between top two classes).
+        - ``'runner_up'`` (`int32`): class ID of the second-highest probability class
+          (tie-safe: never equals the winning class when ``len(class_ids) >= 2``).
+        - ``'entropy'`` (`uint8`, ``0..probability_scale``, optional when
+          ``include_entropy=True``): normalized Shannon entropy
+          ``-sum(p_i * ln(p_i)) / ln(K) * probability_scale``.
+
+        Parameters
+        ----------
+        prob_stack : ee.Image
+            Multi-band probability image whose bands correspond 1-to-1 with
+            ``class_ids`` (works for both ``0..1`` float and ``0..100`` byte stacks).
+        class_ids : sequence of int
+            Ordered class IDs matching the band order of ``prob_stack``.
+        probability_scale : int, default=100
+            Integer scale for ``'confusion'`` and ``'entropy'``.
+        include_entropy : bool, default=False
+            If True, also compute and include the ``'entropy'`` band.
+
+        Returns
+        -------
+        ee.Image
+            Multi-band uncertainty image with ``['confusion', 'runner_up']`` (plus
+            ``'entropy'`` if ``include_entropy=True``).
+        """
+        if not isinstance(prob_stack, ee.Image):
+            raise ValueError("prob_stack must be an ee.Image")
+        ids = [int(c) for c in (class_ids or [])]
+        if not ids:
+            raise ValueError("class_ids must be a non-empty sequence of integer class IDs.")
+        if probability_scale <= 0:
+            raise ValueError(f"probability_scale must be positive, got {probability_scale}.")
+
+        num_classes = len(ids)
+        if num_classes == 1:
+            mask_ref = prob_stack.select(0)
+            confusion_const = ee.Image.constant(0)
+            confusion_const = confusion_const.byte() if probability_scale <= 255 else confusion_const.toInt()
+            confusion = confusion_const.updateMask(mask_ref.mask()).rename('confusion')
+            runner_up = (
+                ee.Image.constant(ids[0])
+                .toInt()
+                .updateMask(mask_ref.mask())
+                .rename('runner_up')
+            )
+            layers: List[ee.Image] = [confusion, runner_up]
+            if include_entropy:
+                layers.append(
+                    self._compute_entropy_band(
+                        prob_stack.toFloat(),
+                        num_classes=1,
+                        probability_scale=probability_scale,
+                        mask_source=mask_ref,
+                    )
+                )
+            return ee.Image.cat(layers)
+
+        prob_float = prob_stack.toFloat()
+        prob_sum = prob_float.reduce(ee.Reducer.sum()).max(1e-6)
+        p_norm = prob_float.divide(prob_sum)
+
+        prob_arr = p_norm.toArray()
+        max_prob_index = prob_arr.arrayArgmax().arrayGet(0)
+        p1 = prob_arr.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]).toFloat()
+
+        # Tie-safe runner-up: mask out the winning band index so exact ties pick a distinct 2nd class
+        masked_bands = [
+            p_norm.select(i).where(max_prob_index.eq(i), -1.0)
+            for i in range(num_classes)
+        ]
+        second_arr = ee.Image.cat(masked_bands).toArray()
+        runner_up_idx = second_arr.arrayArgmax().arrayGet(0)
+        runner_up = (
+            runner_up_idx
+            .remap(list(range(num_classes)), ids)
+            .toInt()
+            .rename('runner_up')
+        )
+        p2 = second_arr.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]).toFloat().max(0.0)
+
+        margin = p1.subtract(p2)
+        confusion_scaled = (
+            ee.Image.constant(1.0)
+            .subtract(margin)
+            .clamp(0.0, 1.0)
+            .multiply(probability_scale)
+            .round()
+        )
+        confusion = (
+            confusion_scaled.byte() if probability_scale <= 255 else confusion_scaled.toInt()
+        ).rename('confusion')
+
+        layers = [confusion, runner_up]
+        if include_entropy:
+            layers.append(
+                self._compute_entropy_band(
+                    p_norm,
+                    num_classes=num_classes,
+                    probability_scale=probability_scale,
+                )
+            )
+        return ee.Image.cat(layers)
+    
+    #function to summarize confusion layer
+    #provide complementary information regarding class confusion aside from model class accuracy
+    #highlighting the test data which often not enough to capture overall map's quality
+    def summarize_class_confusion(
+        self,
+        classification_img: ee.Image,
+        confusion_img: ee.Image,
+        aoi: Any,
+        scale: int = 30,
+        class_names: Optional[Any] = None,
+        classification_band: str = 'classification',
+        confusion_band: str = 'confusion',
+        max_pixels: float = 1e9,
+        tile_scale: int = 4,
+    ) -> List[Dict[str, Any]]:
+        """
+        Compute wall-to-wall per-class mean confusion across an Area of Interest.
+
+        Runs a single grouped Earth Engine ``reduceRegion`` call (``bestEffort=True``)
+        over ``classification_img`` and ``confusion_img`` so users can identify which
+        mapped land cover classes exhibit the highest spatial confusion.
+
+        Parameters
+        ----------
+        classification_img : ee.Image
+            Image containing the categorical ``classification_band`` (can be the
+            same multi-band image passed as ``confusion_img``).
+        confusion_img : ee.Image
+            Image containing the ``confusion_band`` (e.g. ``'confusion'`` in ``0..100``).
+        aoi : ee.Geometry or ee.FeatureCollection
+            Area of Interest over which to aggregate per-class confusion.
+        scale : int, default=30
+            Spatial resolution in meters for ``reduceRegion``.
+        class_names : dict, pandas.DataFrame, or list of dict, optional
+            Land cover scheme used to map integer class IDs to human-readable names.
+        classification_band : str, default='classification'
+            Band name containing categorical class IDs.
+        confusion_band : str, default='confusion'
+            Band name containing confusion values.
+        max_pixels : float, default=1e9
+            ``maxPixels`` safeguard passed to ``reduceRegion``.
+        tile_scale : int, default=4
+            ``tileScale`` memory safeguard passed to ``reduceRegion``.
+
+        Returns
+        -------
+        list of dict
+            Per-class summary records sorted by ``mean_confusion`` descending:
+            ``[{'class_id': int, 'class_name': str, 'mean_confusion': float, 'pixel_count': int}, ...]``.
+        """
+        if not isinstance(classification_img, ee.Image):
+            raise ValueError("classification_img must be an ee.Image")
+        if not isinstance(confusion_img, ee.Image):
+            raise ValueError("confusion_img must be an ee.Image")
+        if scale <= 0:
+            raise ValueError(f"scale must be positive, got {scale}.")
+
+        region = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+
+        conf_band = confusion_img.select(confusion_band).toFloat().rename('confusion')
+        cls_band = classification_img.select(classification_band).toInt().rename('class_id')
+        combined = conf_band.addBands(cls_band)
+
+        grouped_reducer = (
+            ee.Reducer.mean()
+            .combine(reducer2=ee.Reducer.count(), sharedInputs=True)
+            .group(groupField=1, groupName='class_id')
+        )
+
+        raw_result = combined.reduceRegion(
+            reducer=grouped_reducer,
+            geometry=region,
+            scale=scale,
+            maxPixels=max_pixels,
+            bestEffort=True,
+            tileScale=tile_scale,
+        ).getInfo() or {}
+
+        groups = raw_result.get('groups') or []
+        name_map = extract_class_name_map(class_names)
+
+        summary: List[Dict[str, Any]] = []
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            raw_cid = group.get('class_id')
+            mean_val = group.get('mean', group.get(f'{confusion_band}_mean', group.get('confusion_mean')))
+            if raw_cid is None or mean_val is None:
+                continue
+            count_val = group.get('count', group.get(f'{confusion_band}_count', group.get('confusion_count', 0)))
+            cid = int(round(float(raw_cid)))
+            summary.append({
+                'class_id': cid,
+                'class_name': name_map.get(cid, f'Class {cid}'),
+                'mean_confusion': round(float(mean_val), 2),
+                'pixel_count': int(round(float(count_val or 0))),
+            })
+
+        summary.sort(key=lambda row: (-row['mean_confusion'], row['class_id']))
+        return summary
 
     def classify_with_model(
         self,
@@ -688,10 +1060,13 @@ class Generate_LULC:
         spatial_smoothing: bool = False,
         smoothing_radius: int = 1,
         smoothing_sigma: float = 1.0,
+        include_uncertainty: bool = False,
+        include_entropy: bool = False,
     ) -> ee.Image:
         """
         Apply a previously trained ``ee.Classifier`` (hard or MULTIPROBABILITY)
-        to a target ``ee.Image`` predictor stack (used for Model Transfer).
+        to a target ``ee.Image`` predictor stack (used for Model Transfer and
+        single-period soft classification with optional spatial uncertainty layers).
         """
         if not isinstance(image, ee.Image):
             raise ValueError("image must be an ee.Image")
@@ -699,6 +1074,10 @@ class Generate_LULC:
             raise ValueError(f"mode must be 'hard', 'soft', or 'multiprobability', got '{mode}'")
         #if hard classification is used, use img classify
         if mode == 'hard':
+            if include_uncertainty or include_entropy:
+                raise ValueError(
+                    "include_uncertainty and include_entropy require mode='soft' or mode='multiprobability'."
+                )
             return image.classify(trained_model)
 
         if not class_ids:
@@ -728,22 +1107,46 @@ class Generate_LULC:
                 .round()
                 .byte()
             )
-        if not include_final_map:
+        if not include_final_map and not include_uncertainty and not include_entropy:
             return prob_stack
 
-        max_prob_index = prob_stack.toArray().arrayArgmax().arrayGet(0)
-        final_lc = (
-            max_prob_index
-            .remap(list(range(len(sorted_ids))), sorted_ids)
-            .rename('classification')
-        )
-        max_confidence = (
-            prob_stack.toArray()
-            .arrayReduce(ee.Reducer.max(), [0])
-            .arrayGet([0])
-            .rename('confidence')
-        )
-        return prob_stack.addBands([final_lc, max_confidence])
+        extra_bands: List[ee.Image] = []
+        if include_final_map:
+            max_prob_index = prob_stack.toArray().arrayArgmax().arrayGet(0)
+            final_lc = (
+                max_prob_index
+                .remap(list(range(len(sorted_ids))), sorted_ids)
+                .rename('classification')
+            )
+            max_confidence = (
+                prob_stack.toArray()
+                .arrayReduce(ee.Reducer.max(), [0])
+                .arrayGet([0])
+                .rename('confidence')
+            )
+            extra_bands.extend([final_lc, max_confidence])
+
+        if include_uncertainty:
+            uncertainty_img = self.compute_uncertainty_layers(
+                prob_stack=prob_stack,
+                class_ids=sorted_ids,
+                probability_scale=probability_scale,
+                include_entropy=include_entropy,
+            )
+            extra_bands.append(uncertainty_img)
+        elif include_entropy:
+            prob_float = prob_stack.toFloat()
+            prob_sum = prob_float.reduce(ee.Reducer.sum()).max(1e-6)
+            p_norm = prob_float.divide(prob_sum)
+            entropy_band = self._compute_entropy_band(
+                p_norm=p_norm,
+                num_classes=len(sorted_ids),
+                probability_scale=probability_scale,
+                mask_source=prob_stack.select(0),
+            )
+            extra_bands.append(entropy_band)
+
+        return prob_stack.addBands(extra_bands)
         ############################# Feature importance ###########################
         #feature importance that can be used by hard or soft classification
     ## System Response 6.3 Model Evaluation
@@ -1195,6 +1598,8 @@ class Generate_LULC:
         spatial_smoothing: bool = False,
         smoothing_radius: int = 1,
         smoothing_sigma: float = 1.0,
+        include_uncertainty: bool = False,
+        include_entropy: bool = False,
     ) -> Dict[str, Any]:
         """
         Run multitemporal Random Forest classification across N >= 2 periods in either
@@ -1272,6 +1677,8 @@ class Generate_LULC:
                         spatial_smoothing=spatial_smoothing,
                         smoothing_radius=smoothing_radius,
                         smoothing_sigma=smoothing_sigma,
+                        include_uncertainty=include_uncertainty,
+                        include_entropy=include_entropy,
                     ))
                     trained_model = model_info.get('model')
                     cids = model_info.get('class_ids')
@@ -1341,6 +1748,8 @@ class Generate_LULC:
                     spatial_smoothing=spatial_smoothing,
                     smoothing_radius=smoothing_radius,
                     smoothing_sigma=smoothing_sigma,
+                    include_uncertainty=include_uncertainty,
+                    include_entropy=include_entropy,
                 ))
                 ref_model = model_info['model']
                 ref_cids = model_info['class_ids']
@@ -1385,6 +1794,8 @@ class Generate_LULC:
                     spatial_smoothing=spatial_smoothing,
                     smoothing_radius=smoothing_radius,
                     smoothing_sigma=smoothing_sigma,
+                    include_uncertainty=include_uncertainty,
+                    include_entropy=include_entropy,
                 )
                 models[label] = ref_model
                 if ref_cids is not None:
