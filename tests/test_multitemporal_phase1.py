@@ -117,7 +117,7 @@ class TestRoy2016Harmonization:
 
     @patch("luma_ge.data_acquisition.ee")
     @patch("luma_ge.data_acquisition.ensure_ee_initialized")
-    def test_roy2016_rma_harmonization_applies_only_to_l4_l5_l7_and_preserves_alias(self, mock_init, mock_ee):
+    def test_roy2016_rma_harmonization_applies_only_to_l4_l5_l7(self, mock_init, mock_ee):
         mock_ee.Image.side_effect = lambda x=None: x if isinstance(x, MagicMock) else _make_chainable_ee_image()
         mock_ee.Image.constant.return_value = _make_chainable_ee_image("const")
 
@@ -135,9 +135,8 @@ class TestRoy2016Harmonization:
         img_l5.select.assert_called_with(["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"])
         assert out_l5 is not None
 
-        # Deprecated alias delegates identically
         img_l7 = _make_chainable_ee_image("l7")
-        out_l7 = rd.apply_brdf_harmonization(img_l7, "L7")
+        out_l7 = rd.apply_landsat_harmonization(img_l7, "L7")
         img_l7.select.assert_called_with(["BLUE", "GREEN", "RED", "NIR", "SWIR1", "SWIR2"])
         assert out_l7 is not None
 

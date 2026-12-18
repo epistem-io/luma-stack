@@ -17,8 +17,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-#Mapping from Awesome Spectral Index short band codes to luma_ge standardized band names
-band_name_standarize= {
+# Mapping from Awesome Spectral Index short band codes to luma_ge standardized band names
+_SPYNDEX_TO_LUMA_BAND = {
     'N': 'NIR',
     'R': 'RED',
     'G': 'GREEN',
@@ -32,7 +32,7 @@ band_name_standarize= {
     'T': 'THERMAL',
 }
 
-band_name_standarize = {v: k for k, v in band_name_standarize.items()}
+_LUMA_TO_SPYNDEX_BAND = {v: k for k, v in _SPYNDEX_TO_LUMA_BAND.items()}
 
 #multitemporal predictor availability check
 def filter_compatible_indices(
@@ -65,12 +65,12 @@ def filter_compatible_indices(
 
         idx_info = calc.spyndex_indices[idx_name]
         req_codes = getattr(idx_info, 'bands', []) or []
-        req_luma_bands = [band_name_standarize.get(code, code) for code in req_codes]
+        req_luma_bands = [_SPYNDEX_TO_LUMA_BAND.get(code, code) for code in req_codes]
 
         # Only check optical/thermal band codes present in our mapping; constants are in base_params
         missing = [
             b for b in req_luma_bands
-            if b in band_name_standarize and b not in avail_set
+            if b in _LUMA_TO_SPYNDEX_BAND and b not in avail_set
         ]
         if missing:
             logger.warning(
@@ -121,7 +121,7 @@ def compute_single_image_indices(
 
     params: Dict[str, Any] = {}
     avail_set = set(available_bands)
-    for luma_band, spy_code in band_name_standarize.items():
+    for luma_band, spy_code in _LUMA_TO_SPYNDEX_BAND.items():
         if luma_band in avail_set:
             params[spy_code] = image.select(luma_band)
 

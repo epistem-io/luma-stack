@@ -81,7 +81,7 @@ luma-stack/
 │   │   │   ├── def get_s2_optical_data()
 │   │   │   ├── def get_optical_data()
 │   │   │   ├── def get_thermal_bands()
-│   │   │   ├── def apply_brdf_harmonization()
+│   │   │   ├── def apply_landsat_harmonization()
 │   │   │   └── def get_multitemporal_optical_data()
 │   │   ├── class Reflectance_Stats
 │   │   │   ├── def __init__()
