@@ -629,22 +629,133 @@ def plot_gain_loss(
     return fig
 
 
+_CHANGE_MAP_COLORS = ["#ffffff", "#d9d9d9", "#e65100"]
+_CHANGE_MAP_LABELS = ["Excluded", "Unchanged", "Changed"]
+
+_CLASS_MAP_COLORS = ["#ffffff", "#efefef", "#7a9cc6", "#2e7d32", "#c62828"]
+_CLASS_MAP_LABELS = ["Excluded", "Other classes", "No change", "Gain", "Loss"]
+
+
+def _resolve_pair_years(
+    aligned: Dict[str, Any],
+    t1_year: Optional[int],
+    t2_year: Optional[int],
+) -> Tuple[Any, Any]:
+    if t1_year is not None and t2_year is not None:
+        return t1_year, t2_year
+    info_dict = dict(zip(aligned["info"]["item"], aligned["info"]["value"]))
+    return (
+        info_dict.get("t1 year", "t1") if t1_year is None else t1_year,
+        info_dict.get("t2 year", "t2") if t2_year is None else t2_year,
+    )
+
+
+def _build_change_map_array(aligned: Dict[str, Any]) -> np.ndarray:
+    a1, a2, valid = aligned["a1"], aligned["a2"], aligned["valid"]
+    cat = np.zeros(a1.shape, np.uint8)
+    cat[valid] = 1
+    cat[valid & (a1 != a2)] = 2
+    return cat
+
+
+def _build_class_map_array(aligned: Dict[str, Any], class_id: int) -> np.ndarray:
+    a1, a2, valid = aligned["a1"], aligned["a2"], aligned["valid"]
+    in1, in2 = a1 == class_id, a2 == class_id
+    cat = np.zeros(a1.shape, np.uint8)
+    cat[valid] = 1
+    cat[valid & in1 & in2] = 2
+    cat[valid & ~in1 & in2] = 3
+    cat[valid & in1 & ~in2] = 4
+    return cat
+
+
+def _write_categorical_raster(
+    cat: np.ndarray,
+    grid: Dict[str, Any],
+    tif_path: str,
+    legend_path: str,
+    labels: Sequence[str],
+    colors: Sequence[str],
+    nodata: int = 0,
+) -> Tuple[str, str]:
+    """Write a uint8 categorical GeoTIFF (LZW) and matching legend CSV."""
+    os.makedirs(os.path.dirname(os.path.abspath(tif_path)), exist_ok=True)
+    with rasterio.open(
+        tif_path,
+        "w",
+        driver="GTiff",
+        height=grid["height"],
+        width=grid["width"],
+        count=1,
+        dtype="uint8",
+        crs=grid["crs"],
+        transform=grid["transform"],
+        nodata=nodata,
+        compress="lzw",
+    ) as dst:
+        dst.write(cat.astype(np.uint8, copy=False), 1)
+
+    pd.DataFrame({
+        "code": range(1, len(labels)),
+        "label": list(labels[1:]),
+        "color": list(colors[1:]),
+    }).to_csv(legend_path, index=False)
+    return tif_path, legend_path
+
+
+def export_map_raster(
+    out_dir: str,
+    name: str,
+    mode: str = "custom",
+    aligned: Optional[Dict[str, Any]] = None,
+    class_id: Optional[int] = None,
+    cat: Optional[np.ndarray] = None,
+    grid: Optional[Dict[str, Any]] = None,
+    labels: Optional[Sequence[str]] = None,
+    colors: Optional[Sequence[str]] = None,
+    nodata: int = 0,
+) -> Tuple[str, str]:
+    """
+    Export a categorical LULC raster (GeoTIFF + legend CSV).
+
+    Modes:
+    - ``"change"``: binary changed vs. unchanged map from ``aligned``.
+    - ``"class"``: persistence/gain/loss map for ``class_id`` from ``aligned``.
+    - ``"custom"``: any user-supplied ``cat`` array with ``grid``, ``labels``, and ``colors``.
+    """
+    if mode == "change":
+        if aligned is None:
+            raise ValueError("aligned is required when mode='change'")
+        cat = _build_change_map_array(aligned)
+        grid = aligned["grid"]
+        labels, colors = _CHANGE_MAP_LABELS, _CHANGE_MAP_COLORS
+    elif mode == "class":
+        if aligned is None or class_id is None:
+            raise ValueError("aligned and class_id are required when mode='class'")
+        cat = _build_class_map_array(aligned, int(class_id))
+        grid = aligned["grid"]
+        labels, colors = _CLASS_MAP_LABELS, _CLASS_MAP_COLORS
+    elif mode == "custom":
+        if cat is None or grid is None or labels is None or colors is None:
+            raise ValueError("cat, grid, labels, and colors are required when mode='custom'")
+    else:
+        raise ValueError(f"Unsupported mode: {mode!r}. Expected 'change', 'class', or 'custom'.")
+
+    tif_path = os.path.join(out_dir, f"{name}.tif")
+    legend_path = os.path.join(out_dir, f"{name}_legend.csv")
+    return _write_categorical_raster(cat, grid, tif_path, legend_path, labels, colors, nodata=nodata)
+
+
 def plot_change_map(
     aligned: Dict[str, Any],
     t1_year: Optional[int] = None,
     t2_year: Optional[int] = None
 ) -> plt.Figure:
     """Plot binary map showing changed vs unchanged pixels inside AOI."""
-    a1, a2, valid, g = aligned["a1"], aligned["a2"], aligned["valid"], aligned["grid"]
-    cat = np.zeros(a1.shape, np.uint8)
-    cat[valid] = 1
-    cat[valid & (a1 != a2)] = 2
-    if t1_year is None or t2_year is None:
-        info_dict = dict(zip(aligned["info"]["item"], aligned["info"]["value"]))
-        t1_year = info_dict.get("t1 year", "t1")
-        t2_year = info_dict.get("t2 year", "t2")
+    cat = _build_change_map_array(aligned)
+    t1_year, t2_year = _resolve_pair_years(aligned, t1_year, t2_year)
     return _map_axes(
-        cat, g, ["#ffffff", "#d9d9d9", "#e65100"], ["Excluded", "Unchanged", "Changed"],
+        cat, aligned["grid"], _CHANGE_MAP_COLORS, _CHANGE_MAP_LABELS,
         f"Changed vs unchanged, {t1_year} to {t2_year}",
     )
 
@@ -657,20 +768,10 @@ def plot_class_map(
     t2_year: Optional[int] = None
 ) -> plt.Figure:
     """Plot persistence, gain, and loss map for a specific target class."""
-    a1, a2, valid, g = aligned["a1"], aligned["a2"], aligned["valid"], aligned["grid"]
-    in1, in2 = a1 == class_id, a2 == class_id
-    cat = np.zeros(a1.shape, np.uint8)
-    cat[valid] = 1
-    cat[valid & in1 & in2] = 2
-    cat[valid & ~in1 & in2] = 3
-    cat[valid & in1 & ~in2] = 4
-    if t1_year is None or t2_year is None:
-        info_dict = dict(zip(aligned["info"]["item"], aligned["info"]["value"]))
-        t1_year = info_dict.get("t1 year", "t1")
-        t2_year = info_dict.get("t2 year", "t2")
+    cat = _build_class_map_array(aligned, class_id)
+    t1_year, t2_year = _resolve_pair_years(aligned, t1_year, t2_year)
     return _map_axes(
-        cat, g, ["#ffffff", "#efefef", "#7a9cc6", "#2e7d32", "#c62828"],
-        ["Excluded", "Other classes", "No change", "Gain", "Loss"],
+        cat, aligned["grid"], _CLASS_MAP_COLORS, _CLASS_MAP_LABELS,
         f"{class_name}: gain / loss / no change, {t1_year} to {t2_year}",
     )
 
@@ -927,6 +1028,80 @@ class lulc_comparison:
             self.align()
         py1, py2 = self._pair_or_default(y1, y2)
         return plot_change_map(self._get_pair_aligned(py1, py2), py1, py2)
+
+    def _resolve_raster_out_dir(self, out_dir: Optional[str], subfolder: str) -> str:
+        if out_dir is not None:
+            return out_dir
+        if not self.out_dir:
+            raise ValueError("No out_dir specified to export raster")
+        return os.path.join(self.out_dir, subfolder)
+
+    def export_raster(
+        self,
+        mode: str = "change",
+        out_dir: Optional[str] = None,
+        y1: Optional[int] = None,
+        y2: Optional[int] = None,
+        class_id: Union[int, str, Sequence[int]] = "all",
+        cat: Optional[np.ndarray] = None,
+        labels: Optional[Sequence[str]] = None,
+        colors: Optional[Sequence[str]] = None,
+        name: Optional[str] = None,
+        nodata: int = 0,
+    ) -> Union[Tuple[str, str], Dict[int, Tuple[str, str]]]:
+        """
+        Export a categorical map raster (GeoTIFF + legend CSV).
+
+        Modes:
+        - ``"change"``: binary changed vs. unchanged map.
+        - ``"class"``: persistence/gain/loss map(s) for ``class_id`` (int, sequence, or ``"all"``).
+        - ``"custom"``: custom categorical array (e.g. trajectory map) with ``cat``, ``labels``, ``colors``.
+        """
+        if self.aligned is None:
+            self.align()
+        py1, py2 = self._pair_or_default(y1, y2)
+        pair_aligned = self._get_pair_aligned(py1, py2)
+
+        default_subfolders = {
+            "change": "change_map",
+            "class": "class_maps",
+            "custom": "trajectory_map",
+        }
+        target_dir = self._resolve_raster_out_dir(out_dir, default_subfolders.get(mode, mode))
+
+        if mode == "change":
+            return export_map_raster(
+                target_dir, name or f"change_map_{py1}_{py2}", mode="change",
+                aligned=pair_aligned, nodata=nodata,
+            )
+        if mode == "class":
+            if isinstance(class_id, str) and class_id.lower() == "all":
+                cids = [int(i) for i in self.lookup["id"].tolist()]
+                return {
+                    cid: export_map_raster(
+                        target_dir, f"class_map_{cid}_{py1}_{py2}", mode="class",
+                        aligned=pair_aligned, class_id=cid, nodata=nodata,
+                    )
+                    for cid in cids
+                }
+            if isinstance(class_id, (list, tuple, set)):
+                cids = [int(i) for i in class_id]
+                return {
+                    cid: export_map_raster(
+                        target_dir, f"class_map_{cid}_{py1}_{py2}", mode="class",
+                        aligned=pair_aligned, class_id=cid, nodata=nodata,
+                    )
+                    for cid in cids
+                }
+            cid = int(class_id)
+            return export_map_raster(
+                target_dir, name or f"class_map_{cid}_{py1}_{py2}", mode="class",
+                aligned=pair_aligned, class_id=cid, nodata=nodata,
+            )
+        return export_map_raster(
+            target_dir, name or f"trajectory_map_{py1}_{py2}", mode=mode,
+            cat=cat, grid=pair_aligned["grid"], labels=labels, colors=colors, nodata=nodata,
+        )
 
     def _plot_single_class_map(
         self,
