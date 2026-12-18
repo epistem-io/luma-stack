@@ -9,7 +9,19 @@ from matplotlib.colors import is_color_like
 
 
 def build_trajectory(pair, lookup, transition_groups):
-    """Return a trajectory map and pair-to-category table, or None if disabled."""
+    """Group valid land-cover transitions into user-defined categories.
+
+    Supply aligned arrays a1, a2 and a boolean valid mask in pair, and an
+    id/name lookup. Each transition_groups entry maps a group name to a
+    dictionary containing (from_id, to_id) pairs under 'transitions' and
+    an optional 'color'. A pair assigned to multiple groups raises ValueError.
+
+    Return None for an absent or empty mapping. Otherwise, return cat (a
+    uint8 raster), labels and colors indexed by code, and mapping (a table
+    linking observed and configured pairs to their categories). Code 0
+    marks excluded pixels, 1 covers other valid transitions, and named
+    groups start at 2 in input order.
+    """
     if transition_groups is None or len(transition_groups) == 0:
         return None
     if not isinstance(transition_groups, dict):
@@ -63,7 +75,6 @@ def build_trajectory(pair, lookup, transition_groups):
             assigned[key] = code
 
     cat = np.zeros(a1.shape, dtype=np.uint8)
-    cat[valid] = 1
     observed, inverse = np.unique(
         np.column_stack((a1[valid], a2[valid])), axis=0, return_inverse=True
     )
