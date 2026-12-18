@@ -58,6 +58,54 @@ class terrain_calculator:
         """
         ensure_ee_initialized()
         logger.info("Terrain calculator initialized")
+    def _load_dem(self, aoi: ee.Geometry, dem_source: str = "NASADEM") -> Optional[ee.Image]:
+        """Load an unclipped single-band 'elevation' DEM image with native projection preserved."""
+        dem_datasets = {
+            "NASADEM": {
+                "asset": "NASA/NASADEM_HGT/001",
+                "band": "elevation",
+                "is_collection": False
+            },
+            "COPERNICUS": {
+                "asset": "COPERNICUS/DEM/GLO30",
+                "band": "DEM", #The band is called DEM, but documentation called it DSM
+                "is_collection": True  #GLO30 is an ImageCollection
+            },
+            "ALOS": {
+                "asset": "JAXA/ALOS/AW3D30/V4_1",
+                "band": "DSM",  # Digital Surface Model
+                "is_collection": False
+            }
+        }
+
+        if dem_source not in dem_datasets:
+            logger.warning(f"Unknown DEM source '{dem_source}', using NASADEM as fallback")
+            dem_source = "NASADEM"
+
+        dem_config = dem_datasets[dem_source]
+        try:
+            if dem_config["is_collection"]:
+                dem_col = ee.ImageCollection(dem_config["asset"]).select(dem_config["band"])
+                # Preserve native tile projection after mosaic() so 3x3 terrain derivatives
+                # do not fall back to the default 1-degree EPSG:4326 mosaic projection.
+                dem = dem_col.mosaic().setDefaultProjection(
+                    dem_col.filterBounds(aoi).first().projection()
+                )
+            else:
+                dem = ee.Image(dem_config["asset"]).select(dem_config["band"])
+            return dem.rename('elevation')
+        except Exception as e:
+            logger.error(f"Failed to load DEM using {dem_source}: {str(e)}")
+            if dem_source != "NASADEM":
+                logger.info("Attempting fallback to NASADEM...")
+                try:
+                    dem = ee.Image("NASA/NASADEM_HGT/001").select('elevation').rename('elevation')
+                    logger.info("Successfully loaded DEM using NASADEM fallback")
+                    return dem
+                except Exception as fallback_e:
+                    logger.error(f"Fallback to NASADEM also failed: {str(fallback_e)}")
+            return None
+
     #Fetch elevation data from earth engine catalog
     def calculate_elevation(self, aoi: ee.Geometry, dem_source: str = "NASADEM") -> ee.Image:
         """
@@ -90,55 +138,14 @@ class terrain_calculator:
         """
         try:
             logger.info(f"Calculating elevation layer using {dem_source} DEM...")
-            
-            # Define DEM datasets and their band names
-            # Each dataset has different band naming conventions
-            dem_datasets = {
-                "NASADEM": {
-                    "asset": "NASA/NASADEM_HGT/001",
-                    "band": "elevation",
-                    "is_collection": False
-                },
-                "COPERNICUS": {
-                    "asset": "COPERNICUS/DEM/GLO30",
-                    "band": "DEM", #The band is called DEM, but documentation called it DSM
-                    "is_collection": True  #GLO30 is an ImageCollection
-                },
-                "ALOS": {
-                    "asset": "JAXA/ALOS/AW3D30/V4_1",
-                    "band": "DSM",  # Digital Surface Model
-                    "is_collection": False
-                }
-            }
-            
-            # Validate DEM source and provide fallback
-            if dem_source not in dem_datasets:
-                logger.warning(f"Unknown DEM source '{dem_source}', using NASADEM as fallback")
-                dem_source = "NASADEM"
-            
-            # Get DEM configuration
-            dem_config = dem_datasets[dem_source]
-            #Load and process DEM, with special treatment for Copernicus DEM
-            if dem_config["is_collection"]:
-                dem = ee.ImageCollection(dem_config["asset"]).select(dem_config["band"]).mosaic().clip(aoi)
-            else:
-                dem = ee.Image(dem_config["asset"]).select(dem_config["band"]).clip(aoi)
-            # Rename band to 'elevation' for consistency across all DEM sources
-            dem = dem.rename('elevation')
+            dem = self._load_dem(aoi, dem_source)
+            if dem is None:
+                return None # type: ignore
+            elevation = dem.clip(aoi)
             logger.info(f"Successfully calculated elevation layer using {dem_source} DEM")
-            return dem
-            
+            return elevation
         except Exception as e:
             logger.error(f"Failed to calculate elevation using {dem_source}: {str(e)}")
-            # Try fallback to NASADEM if different source failed
-            if dem_source != "NASADEM":
-                logger.info("Attempting fallback to NASADEM...")
-                try:
-                    dem = ee.Image("NASA/NASADEM_HGT/001").select('elevation').clip(aoi)
-                    logger.info("Successfully calculated elevation using NASADEM fallback")
-                    return dem
-                except Exception as fallback_e:
-                    logger.error(f"Fallback to NASADEM also failed: {str(fallback_e)}")
             return None # type: ignore
 
     #calculate slope from elevation data 
@@ -174,15 +181,14 @@ class terrain_calculator:
         try:
             logger.info(f"Calculating slope layer using {dem_source} DEM...")
             
-            # Get elevation using the same DEM source for consistency
-            elevation = self.calculate_elevation(aoi, dem_source)
+            # Load unclipped DEM so 3x3 Horn gradients do not dilate AOI edge masks
+            elevation = self._load_dem(aoi, dem_source)
             if elevation is None:
                 logger.error("Failed to get elevation for slope calculation")
                 return None # type: ignore
             
-            # Calculate slope from elevation using Earth Engine's terrain algorithm
-            # ee.Terrain.slope() uses the Horn (1981) algorithm for slope calculation
-            slope = ee.Terrain.slope(elevation).rename('slope')
+            # Calculate slope from unclipped DEM, then clip to AOI
+            slope = ee.Terrain.slope(elevation).clip(aoi).rename('slope')
             logger.info(f"Successfully calculated slope layer using {dem_source} DEM")
             return slope
             
@@ -223,15 +229,14 @@ class terrain_calculator:
         try:
             logger.info(f"Calculating aspect layer using {dem_source} DEM...")
             
-            # Get elevation using the same DEM source for consistency
-            elevation = self.calculate_elevation(aoi, dem_source)
+            # Load unclipped DEM so 3x3 terrain derivatives do not dilate AOI edge masks
+            elevation = self._load_dem(aoi, dem_source)
             if elevation is None:
                 logger.error("Failed to get elevation for aspect calculation")
                 return None # type: ignore
             
-            #Calculate aspect from elevation using Earth Engine's terrain algorithm
-            #ee.Terrain.aspect() computes the compass direction of the steepest slope
-            aspect = ee.Terrain.aspect(elevation).rename('aspect')
+            # Calculate aspect from unclipped DEM, then clip to AOI
+            aspect = ee.Terrain.aspect(elevation).clip(aoi).rename('aspect')
             logger.info(f"Successfully calculated aspect layer using {dem_source} DEM")
             return aspect
             
