@@ -18,6 +18,11 @@ from luma_ge.classification import Generate_LULC
 class _FakeReducer:
     def __init__(self, kind: str):
         self.kind = kind
+        self.weighted = True
+
+    def unweighted(self):
+        self.weighted = False
+        return self
 
 
 class _FakeEEArrayImage:
@@ -93,6 +98,9 @@ class _FakeEEImage:
         out = OrderedDict((k, fn(v)) for k, v in self.bands.items())
         return _FakeEEImage(out, mask=self._mask.copy())
 
+    def toDouble(self):
+        return self.toFloat()
+
     def toFloat(self):
         return self._unary_op(lambda a: a.astype(np.float64))
 
@@ -118,13 +126,19 @@ class _FakeEEImage:
         return self._binary_op(other, lambda a, b: a * b)
 
     def divide(self, other):
-        return self._binary_op(other, lambda a, b: a / b)
+        # Earth Engine returns zero on division by zero, including masked pixels.
+        return self._binary_op(
+            other, lambda a, b: np.divide(a, b, out=np.zeros_like(a), where=b != 0)
+        )
 
     def subtract(self, other):
         return self._binary_op(other, lambda a, b: a - b)
 
     def eq(self, other):
         return self._binary_op(other, lambda a, b: (a == b).astype(np.float64))
+
+    def gt(self, other):
+        return self._binary_op(other, lambda a, b: (a > b).astype(np.float64))
 
     def lte(self, other):
         return self._binary_op(other, lambda a, b: (a <= b).astype(np.float64))
@@ -157,6 +171,8 @@ class _FakeEEImage:
         stack = np.stack(list(self.bands.values()), axis=-1)
         if reducer.kind == "sum":
             reduced = np.sum(stack, axis=-1)
+            if reducer.weighted:
+                reduced *= self._mask
             return _FakeEEImage(OrderedDict([("sum", reduced)]), mask=self._mask.copy())
         if reducer.kind == "max":
             reduced = np.max(stack, axis=-1)
@@ -304,9 +320,10 @@ class TestComputeUncertaintyLayersEEGraph:
             class_ids=[10, 20],
             include_entropy=True,
         )
-        assert unc_img.bands["confusion"].tolist() == [[40.0, 100.0, 100.0]]
-        assert unc_img.bands["runner_up"].tolist() == [[20.0, 20.0, 20.0]]
-        assert unc_img.bands["entropy"].tolist() == [[72.0, 100.0, 0.0]]
+        assert unc_img._mask.tolist() == [[True, True, False]]
+        assert unc_img.bands["confusion"][unc_img._mask].tolist() == [40.0, 100.0]
+        assert unc_img.bands["runner_up"][unc_img._mask].tolist() == [20.0, 20.0]
+        assert unc_img.bands["entropy"][unc_img._mask].tolist() == [72.0, 100.0]
 
     @patch("luma_ge.classification.ee")
     def test_gee_graph_single_class_edge_case_preserves_mask(self, mock_ee):
@@ -390,6 +407,61 @@ class TestSoftClassificationUncertaintyContracts:
         mock_ee.Classifier.smileRandomForest.return_value = mock_rf
 
         return train_fc, predictor_img, mock_trained
+
+    @patch("luma_ge.classification.ee")
+    def test_rounding_and_large_scale(self, mock_ee):
+        _, image, model = self._build_mock_training_setup(mock_ee)
+        image.classify.return_value = _FakeEEImage({
+            "a": [[.496, .1, 0]], "b": [[.504, .2, 0]], "c": [[0, .7, 0]],
+        })
+        for scale in (100, 1000):
+            result = Generate_LULC().classify_with_model(
+                model, image, mode="soft", class_ids=[10, 30, 70],
+                probability_scale=scale, include_uncertainty=True, include_entropy=True,
+            )
+            assert result._mask.tolist() == [[True, True, False]]
+            assert result.bands["classification"][0, 0] == 30
+            assert result.bands["runner_up"][0, 0] == 10
+            assert result.bands["prob_70"][0, 1] == .7 * scale
+            assert result.bands["confidence"][0, 1] == .7 * scale
+            assert result.bands["confusion"][0, 1] == .5 * scale
+            assert result.bands["entropy"][0, 1] == round(.7298467 * scale)
+
+    @patch("luma_ge.classification.ee")
+    def test_smoothing_only_changes_map(self, mock_ee):
+        _, image, model = self._build_mock_training_setup(mock_ee)
+        kwargs = dict(mode="soft", class_ids=[1, 2, 3], include_uncertainty=True, include_entropy=True)
+        ge = Generate_LULC()
+        original = ge.classify_with_model(model, image, **kwargs)
+        neighbour = _FakeEEImage({"a": [[.1]*3], "b": [[.8]*3], "c": [[.1]*3]})
+        with patch.object(_FakeEEImage, "convolve", create=True, return_value=neighbour):
+            mapped = ge.classify_with_model(model, image, spatial_smoothing=True, **kwargs)
+        assert mapped.bands["classification"].tolist() == [[2, 2, 2]]
+        for name, values in original.bands.items():
+            key = "model_classification" if name == "classification" else name
+            np.testing.assert_array_equal(mapped.bands[key], values)
+
+    @patch("luma_ge.classification.ee")
+    def test_fractional_coverage_does_not_weight_classes(self, mock_ee):
+        _, image, model = self._build_mock_training_setup(mock_ee)
+        # Emulate fractional weights on both the probability and entropy sums.
+        original = _FakeEEImage.reduce
+
+        def reduce_partial(img, reducer):
+            reduced = original(img, reducer)
+            if reducer.kind == "sum" and reducer.weighted:
+                return reduced.multiply(.5)
+            return reduced
+
+        with patch.object(_FakeEEImage, "reduce", reduce_partial):
+            for uncertainty in (True, False):
+                out = Generate_LULC().classify_with_model(
+                    model, image, mode="soft", class_ids=[1, 2, 3],
+                    include_uncertainty=uncertainty, include_entropy=True,
+                )
+                assert out.bands["entropy"][0, 0] == 73
+                if uncertainty:
+                    assert out.bands["confusion"][0, 0] == 50
 
     @patch("luma_ge.classification.ee")
     def test_default_backwards_compatibility_no_uncertainty_bands(self, mock_ee):

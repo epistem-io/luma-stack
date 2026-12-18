@@ -22,7 +22,7 @@ def _make_chainable_ee_image(bands=None):
     for method in (
         "select", "rename", "addBands", "multiply", "round", "byte",
         "arrayFlatten", "toArray", "arrayArgmax", "arrayGet", "arrayReduce",
-        "remap", "classify", "clip", "toFloat", "convolve",
+        "remap", "classify", "clip", "toFloat", "convolve", "updateMask",
     ):
         getattr(img, method).return_value = img
     img.bandNames.return_value.getInfo.return_value = bands or [

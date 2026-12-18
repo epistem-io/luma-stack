@@ -616,14 +616,14 @@ class Generate_LULC:
         ntrees, v_split, min_leaf, seed :
             Random Forest hyperparameters.
         probability_scale : int, default=100
-            Scale multiplier applied before rounding probabilities to byte.
+            Output scale. Scores use uint8 through 255 and int32 above 255.
         mode : {'ovr', 'multiprobability'}, default='ovr'
             Soft classification engine.
         return_model : bool, default=False
             When True, returns ``(result_image, model_info)``.
         include_uncertainty : bool, default=False
             When True (requires ``mode='multiprobability'``), appends margin-based
-            ``'confusion'`` (``100 - (P1 - P2)`` scaled ``0..probability_scale``,
+            ``'confusion'`` (``1 - (P1 - P2)`` scaled ``0..probability_scale``,
             higher = more confused) and ``'runner_up'`` (2nd-most-likely class ID).
         include_entropy : bool, default=False
             When True (requires ``mode='multiprobability'``), appends normalized
@@ -640,6 +640,7 @@ class Generate_LULC:
             raise ValueError("training_data must be an ee.FeatureCollection")
         if not isinstance(image, ee.Image):
             raise ValueError("image must be an ee.Image")
+        self._check_scale(probability_scale)
         if mode not in ('ovr', 'multiprobability'):
             raise ValueError(f"mode must be 'ovr' or 'multiprobability', got '{mode}'")
         if mode == 'ovr' and (include_uncertainty or include_entropy):
@@ -742,7 +743,7 @@ class Generate_LULC:
             )
             # Apply to the image and get the probability layer
             # (probability 1 represent the confidence of a pixel belonging to target class)
-            prob_img = image.classify(trained).multiply(probability_scale).round().byte()
+            prob_img = self._encode_scores(image.classify(trained), probability_scale)
             #rename the bands
             #Ensure class_id is integer. 
             class_id_str = class_id.int().format()
@@ -772,8 +773,8 @@ class Generate_LULC:
                     )
                 )
                 .round()
-                .byte()
             )
+            prob_stack = prob_stack.byte() if probability_scale <= 255 else prob_stack.toInt()
 
         #if final map  is not needed, the functin will return prob bands only
         if not include_final_map:
@@ -797,7 +798,22 @@ class Generate_LULC:
         if return_model:
             return stacked, {'mode': 'ovr', 'class_list': class_list}
         return stacked
-    #function to compute shannon entropy 
+    @staticmethod
+    def _check_scale(scale: int) -> None:
+        if isinstance(scale, bool) or not isinstance(scale, int) or not 1 <= scale <= 2_147_483_647:
+            raise ValueError("probability_scale must be an integer from 1 to 2147483647")
+
+    @staticmethod
+    def _encode_scores(scores: ee.Image, scale: int) -> ee.Image:
+        scaled = scores.toDouble().multiply(scale).round()
+        return scaled.byte() if scale <= 255 else scaled.toInt()
+
+    @staticmethod
+    def _normalise_scores(scores: ee.Image) -> ee.Image:
+        # Fractional spatial coverage must not weight the class dimension.
+        total = scores.reduce(ee.Reducer.sum().unweighted())
+        return scores.updateMask(total.gt(0)).divide(total)
+
     def _compute_entropy_band(
         self,
         p_norm: ee.Image,
@@ -814,19 +830,10 @@ class Generate_LULC:
             return base.rename('entropy')
 
         safe_log = p_norm.where(p_norm.lte(0), 1.0).log()
-        raw_entropy = p_norm.multiply(safe_log).multiply(-1.0).reduce(ee.Reducer.sum())
-        scaled = (
-            raw_entropy
-            .divide(math.log(num_classes))
-            .clamp(0.0, 1.0)
-            .multiply(probability_scale)
-            .round()
-        )
-        scaled = scaled.byte() if probability_scale <= 255 else scaled.toInt()
-        return scaled.rename('entropy')
-    
-    #main orchestrator for computing spatial accuracy (model confusion)
-    #server side computation 
+        raw_entropy = p_norm.multiply(safe_log).multiply(-1.0).reduce(ee.Reducer.sum().unweighted())
+        entropy = raw_entropy.divide(math.log(num_classes)).clamp(0.0, 1.0)
+        return self._encode_scores(entropy, probability_scale).rename('entropy')
+
     def compute_uncertainty_layers(
         self,
         prob_stack: ee.Image,
@@ -840,8 +847,8 @@ class Generate_LULC:
         Builds a pure server-side Earth Engine expression graph 
         returning a multi-band ``ee.Image`` containing:
         - ``'confusion'`` (`uint8`, ``0..probability_scale``): margin-based confusion
-          ``round((1 - (P1 - P2)) * probability_scale)``, where ``0`` = completely
-          certain and ``probability_scale`` (default ``100``) = maximally confused
+          ``round((1 - (P1 - P2)) * probability_scale)``, where ``0`` = strong
+          agreement and ``probability_scale`` (default ``100``) = maximally confused
           (tie between top two classes).
         - ``'runner_up'`` (`int32`): class ID of the second-highest probability class
           (tie-safe: never equals the winning class when ``len(class_ids) >= 2``).
@@ -872,12 +879,11 @@ class Generate_LULC:
         ids = [int(c) for c in (class_ids or [])]
         if not ids:
             raise ValueError("class_ids must be a non-empty sequence of integer class IDs.")
-        if probability_scale <= 0:
-            raise ValueError(f"probability_scale must be positive, got {probability_scale}.")
-
+        self._check_scale(probability_scale)
+        p_norm = self._normalise_scores(prob_stack.toDouble())
         num_classes = len(ids)
         if num_classes == 1:
-            mask_ref = prob_stack.select(0)
+            mask_ref = p_norm.select(0)
             confusion_const = ee.Image.constant(0)
             confusion_const = confusion_const.byte() if probability_scale <= 255 else confusion_const.toInt()
             confusion = confusion_const.updateMask(mask_ref.mask()).rename('confusion')
@@ -891,17 +897,13 @@ class Generate_LULC:
             if include_entropy:
                 layers.append(
                     self._compute_entropy_band(
-                        prob_stack.toFloat(),
+                        p_norm,
                         num_classes=1,
                         probability_scale=probability_scale,
                         mask_source=mask_ref,
                     )
                 )
             return ee.Image.cat(layers)
-
-        prob_float = prob_stack.toFloat()
-        prob_sum = prob_float.reduce(ee.Reducer.sum()).max(1e-6)
-        p_norm = prob_float.divide(prob_sum)
 
         prob_arr = p_norm.toArray()
         max_prob_index = prob_arr.arrayArgmax().arrayGet(0)
@@ -923,16 +925,8 @@ class Generate_LULC:
         p2 = second_arr.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]).toFloat().max(0.0)
 
         margin = p1.subtract(p2)
-        confusion_scaled = (
-            ee.Image.constant(1.0)
-            .subtract(margin)
-            .clamp(0.0, 1.0)
-            .multiply(probability_scale)
-            .round()
-        )
-        confusion = (
-            confusion_scaled.byte() if probability_scale <= 255 else confusion_scaled.toInt()
-        ).rename('confusion')
+        inverse_margin = ee.Image.constant(1.0).subtract(margin).clamp(0.0, 1.0)
+        confusion = self._encode_scores(inverse_margin, probability_scale).rename('confusion')
 
         layers = [confusion, runner_up]
         if include_entropy:
@@ -1332,6 +1326,8 @@ class Generate_LULC:
         Apply a previously trained ``ee.Classifier`` (hard or MULTIPROBABILITY)
         to a target ``ee.Image`` predictor stack (used for Model Transfer and
         single-period soft classification with optional spatial uncertainty layers).
+        Smoothing changes only classification. With smoothing and a final map,
+        model_classification identifies the original winner for diagnostics.
         """
         if not isinstance(image, ee.Image):
             raise ValueError("image must be an ee.Image")
@@ -1350,66 +1346,42 @@ class Generate_LULC:
         #if multiprobability is used, follow this workflow
         sorted_ids = sorted(int(c) for c in class_ids)
         prob_band_names, _ = build_prob_band_names(sorted_ids, class_names=class_names)
-        raw_prob_img = image.classify(trained_model)
-        prob_stack = (
-            raw_prob_img
-            .arrayFlatten([prob_band_names])
-            .multiply(probability_scale)
-            .round()
-            .byte()
-        )
-        if spatial_smoothing:
-            prob_stack = (
-                prob_stack.toFloat()
-                .convolve(
-                    ee.Kernel.gaussian(
-                        radius=smoothing_radius,
-                        sigma=smoothing_sigma,
-                        units='pixels',
-                        normalize=True,
-                    )
-                )
-                .round()
-                .byte()
-            )
+        self._check_scale(probability_scale)
+        scores = image.classify(trained_model).arrayFlatten([prob_band_names])
+        scores = scores.updateMask(scores.reduce(ee.Reducer.max()).gt(0))
+        prob_stack = self._encode_scores(scores, probability_scale)
         if not include_final_map and not include_uncertainty and not include_entropy:
             return prob_stack
 
         extra_bands: List[ee.Image] = []
         if include_final_map:
-            max_prob_index = prob_stack.toArray().arrayArgmax().arrayGet(0)
-            final_lc = (
-                max_prob_index
-                .remap(list(range(len(sorted_ids))), sorted_ids)
-                .rename('classification')
-            )
-            max_confidence = (
-                prob_stack.toArray()
-                .arrayReduce(ee.Reducer.max(), [0])
-                .arrayGet([0])
-                .rename('confidence')
-            )
-            extra_bands.extend([final_lc, max_confidence])
+            def winner(stack: ee.Image) -> ee.Image:
+                index = stack.toArray().arrayArgmax().arrayGet(0)
+                return index.remap(list(range(len(sorted_ids))), sorted_ids)
+
+            # Only the displayed map uses neighbourhood evidence.
+            mapped = scores
+            if spatial_smoothing:
+                kernel = ee.Kernel.gaussian(
+                    radius=smoothing_radius, sigma=smoothing_sigma,
+                    units='pixels', normalize=True,
+                )
+                mapped = scores.convolve(kernel).updateMask(scores.select(0).mask().gt(0))
+            extra_bands.append(winner(mapped).rename('classification'))
+            confidence = self._encode_scores(scores.reduce(ee.Reducer.max()), probability_scale)
+            extra_bands.append(confidence.rename('confidence'))
+            if spatial_smoothing:
+                extra_bands.append(winner(scores).rename('model_classification'))
 
         if include_uncertainty:
-            uncertainty_img = self.compute_uncertainty_layers(
-                prob_stack=prob_stack,
-                class_ids=sorted_ids,
-                probability_scale=probability_scale,
-                include_entropy=include_entropy,
-            )
-            extra_bands.append(uncertainty_img)
+            extra_bands.append(self.compute_uncertainty_layers(
+                scores, sorted_ids, probability_scale, include_entropy,
+            ))
         elif include_entropy:
-            prob_float = prob_stack.toFloat()
-            prob_sum = prob_float.reduce(ee.Reducer.sum()).max(1e-6)
-            p_norm = prob_float.divide(prob_sum)
-            entropy_band = self._compute_entropy_band(
-                p_norm=p_norm,
-                num_classes=len(sorted_ids),
-                probability_scale=probability_scale,
-                mask_source=prob_stack.select(0),
-            )
-            extra_bands.append(entropy_band)
+            normalised = self._normalise_scores(scores.toDouble())
+            extra_bands.append(self._compute_entropy_band(
+                normalised, len(sorted_ids), probability_scale, normalised.select(0),
+            ))
 
         return prob_stack.addBands(extra_bands)
         ############################# Feature importance ###########################
