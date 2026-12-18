@@ -13,7 +13,6 @@ from luma_ge.classification import (
     FeatureExtraction,
     Generate_LULC,
     build_prob_band_names,
-    compute_log_loss_from_arrays,
 )
 from luma_ge.accuracy import thematic_accuracy
 
@@ -23,7 +22,7 @@ def _make_chainable_ee_image(bands=None):
     for method in (
         "select", "rename", "addBands", "multiply", "round", "byte",
         "arrayFlatten", "toArray", "arrayArgmax", "arrayGet", "arrayReduce",
-        "remap", "classify", "clip", "toFloat", "convolve",
+        "remap", "classify", "clip", "toFloat", "convolve", "updateMask",
     ):
         getattr(img, method).return_value = img
     img.bandNames.return_value.getInfo.return_value = bands or [
@@ -466,24 +465,7 @@ class TestPhase4ClassificationAndAccuracy:
                 period_order=["t2010", "t2015", "t2025"],
             )
 
-    def test_optional_log_loss_arrays_and_evaluate_model(self):
-        import math
-
-        ll = compute_log_loss_from_arrays(
-            y_true=[1, 3],
-            y_prob=[[0.8, 0.1, 0.1], [0.1, 0.2, 0.7]],
-            class_ids=[1, 2, 3],
-        )
-        assert ll == pytest.approx(-(math.log(0.8) + math.log(0.7)) / 2.0)
-
-        # Auto-normalizes percentage-scaled rows [0..100]
-        ll_pct = compute_log_loss_from_arrays(
-            y_true=[1, 3],
-            y_prob=[[80, 10, 10], [10, 20, 70]],
-            class_ids=[1, 2, 3],
-        )
-        assert ll_pct == pytest.approx(ll)
-
+    def test_optional_log_loss_in_evaluate_model(self):
         lulc = Generate_LULC()
         test_fc = MagicMock()
         cm = MagicMock()

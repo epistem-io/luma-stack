@@ -6,6 +6,8 @@ Provides:
 - Support feature extraction, model training, and model evaluation
 """
 import logging
+import math
+import random
 import re
 import pandas as pd
 import numpy as np
@@ -85,55 +87,157 @@ def build_prob_band_names(
 
     return band_names, cid_to_band
 
-#compuete cross entropy loss from predicted probability 
-def compute_log_loss_from_arrays(
-    y_true: Sequence[int],
-    y_prob: Any,
-    class_ids: Optional[Sequence[int]] = None,
-    eps: float = 1e-6,
-) -> float:
+#compute distance in meters between coordinate point
+#use to generate candidate sample sites
+def _haversine_distance_m(
+    lon1: float,
+    lat1: float,
+    lons2: np.ndarray,
+    lats2: np.ndarray,
+) -> np.ndarray:
+    """Great-circle distance in meters between ``(lon1, lat1)`` and arrays ``(lons2, lats2)``."""
+    earth_radius_m = 6371008.8
+    lon1_r = math.radians(lon1)
+    lat1_r = math.radians(lat1)
+    lons2_r = np.radians(lons2)
+    lats2_r = np.radians(lats2)
+    dlon = lons2_r - lon1_r
+    dlat = lats2_r - lat1_r
+    a = np.sin(dlat / 2.0) ** 2 + math.cos(lat1_r) * np.cos(lats2_r) * np.sin(dlon / 2.0) ** 2
+    return 2.0 * earth_radius_m * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+#active learning function, select spaces for candidate sample
+def select_spaced_candidates(
+    candidates: Sequence[Dict[str, Any]],
+    n_samples: int = 50, #maximum samples that will be generated, all class. 
+    min_distance_m: float = 500.0,
+    strategy: str = 'stratified_uncertainty',
+    seed: int = 0,
+) -> List[Dict[str, Any]]:
     """
-    Compute multi-class log loss (cross-entropy) from predicted probability vectors.
+    Greedily select spatially separated, high-confusion candidate sample sites.
 
     Parameters
     ----------
-    y_true : sequence of int
-        Ground truth class IDs of length N.
-    y_prob : array-like of shape (N, K)
-        Predicted class probabilities (each row ordered along ``class_ids``).
-        If values appear scaled (row sums > 1.5), rows are normalized by row sum.
-    class_ids : sequence of int, optional
-        Ordered class IDs matching columns of ``y_prob``. Defaults to ``sorted(set(y_true))``.
-    eps : float, default=1e-6
-        Probability clipping threshold to avoid ``log(0)``.
+    candidates : sequence of dict
+        Each dict must contain ``'lon'``, ``'lat'``, ``'confusion_score'``,
+        and ``'predicted_class'`` (optional fields like ``'runner_up_class'``
+        are preserved).
+    seed : int, default=0
+        Reproduces the class rotation and tie breaks for the same pool.
+    n_samples : int, default=50
+        Maximum number of candidate sites to return.
+    min_distance_m : float, default=500.0
+        Minimum great-circle distance in meters between any two selected sites
+        (EPSG:4326). Set to ``0`` to disable spatial spacing.
+    strategy : {'stratified_uncertainty', 'top_uncertainty'}, default='stratified_uncertainty'
+        - ``'stratified_uncertainty'``: round-robin across predicted classes
+          (highest ``confusion_score`` first within each class) while enforcing
+          ``min_distance_m``, naturally balancing classes and backfilling if a
+          class runs out of spaced candidates.
+        - ``'top_uncertainty'``: strictly greedy by descending ``confusion_score``
+          across all classes while enforcing ``min_distance_m``.
+
+    Returns
+    -------
+    list of dict
+        Copied candidate records (at most ``n_samples``), each annotated with a
+        1-based ``'priority_rank'`` integer.
     """
-    y_true_arr = [int(v) for v in y_true]
-    probs = np.asarray(y_prob, dtype=np.float64)
-    if probs.ndim != 2 or len(y_true_arr) != probs.shape[0]:
+    if n_samples <= 0:
+        raise ValueError(f"n_samples must be positive, got {n_samples}.")
+    if min_distance_m < 0:
+        raise ValueError(f"min_distance_m must be non-negative, got {min_distance_m}.")
+    if strategy not in ('stratified_uncertainty', 'top_uncertainty'):
         raise ValueError(
-            f"y_prob shape {probs.shape} does not match len(y_true)={len(y_true_arr)}."
-        )
-    if len(y_true_arr) == 0:
-        raise ValueError("Cannot compute log loss on an empty sample set.")
-
-    ids = [int(c) for c in (class_ids if class_ids is not None else sorted(set(y_true_arr)))]
-    if len(ids) != probs.shape[1]:
-        raise ValueError(
-            f"len(class_ids)={len(ids)} does not match probability columns {probs.shape[1]}."
+            f"strategy must be 'stratified_uncertainty' or 'top_uncertainty', got '{strategy}'."
         )
 
-    id_to_col = {cid: idx for idx, cid in enumerate(ids)}
-    row_sums = probs.sum(axis=1, keepdims=True)
-    if np.any(row_sums > 1.5):
-        probs = np.divide(probs, np.where(row_sums > 0, row_sums, 1.0))
+    valid: List[Dict[str, Any]] = []
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        try:
+            lon = float(item['lon'])
+            lat = float(item['lat'])
+            score = float(item['confusion_score'])
+            pred_cls = int(round(float(item['predicted_class'])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(lon) and math.isfinite(lat) and math.isfinite(score)):
+            continue
+        rec = dict(item)
+        rec['lon'] = lon
+        rec['lat'] = lat
+        rec['confusion_score'] = score
+        rec['predicted_class'] = pred_cls
+        valid.append(rec)
 
-    total_nll = 0.0
-    for row_idx, cid in enumerate(y_true_arr):
-        if cid not in id_to_col:
-            raise ValueError(f"Ground truth class ID {cid} missing from class_ids {ids}.")
-        p = float(np.clip(probs[row_idx, id_to_col[cid]], eps, 1.0 - eps))
-        total_nll -= float(np.log(p))
-    return total_nll / float(len(y_true_arr))
+    if not valid:
+        return []
+
+    # Canonicalise the pool before shuffling so EE response order cannot break ties.
+    rng = random.Random(seed)
+    valid.sort(key=lambda rec: (rec['lat'], rec['lon'], rec['predicted_class'], rec['confusion_score']))
+    rng.shuffle(valid)
+    valid.sort(key=lambda rec: -rec['confusion_score'])
+
+    selected: List[Dict[str, Any]] = []
+    selected_lons: List[float] = []
+    selected_lats: List[float] = []
+
+    def _is_far_enough(rec: Dict[str, Any]) -> bool:
+        if min_distance_m <= 0.0 or not selected_lons:
+            return True
+        dists = _haversine_distance_m(
+            rec['lon'],
+            rec['lat'],
+            np.asarray(selected_lons, dtype=np.float64),
+            np.asarray(selected_lats, dtype=np.float64),
+        )
+        return bool(np.all(dists >= min_distance_m))
+
+    def _accept(rec: Dict[str, Any]) -> None:
+        chosen = dict(rec)
+        chosen['priority_rank'] = len(selected) + 1
+        selected.append(chosen)
+        selected_lons.append(rec['lon'])
+        selected_lats.append(rec['lat'])
+
+    if strategy == 'top_uncertainty': #purely highest confusion (ignores class balance).
+        for rec in valid:
+            if _is_far_enough(rec):
+                _accept(rec)
+                if len(selected) >= n_samples:
+                    break
+        return selected
+
+    # strategy == 'stratified_uncertainty': round-robin across a seeded permutation of predicted classes
+    by_class: Dict[int, List[Dict[str, Any]]] = {}
+    for rec in valid:
+        by_class.setdefault(rec['predicted_class'], []).append(rec)
+    ordered_classes = sorted(by_class)
+    rng.shuffle(ordered_classes)
+    pointers = {cid: 0 for cid in ordered_classes}
+
+    while len(selected) < n_samples:
+        added_in_round = False
+        for cid in ordered_classes:
+            if len(selected) >= n_samples:
+                break
+            bucket = by_class[cid]
+            ptr = pointers[cid]
+            while ptr < len(bucket) and not _is_far_enough(bucket[ptr]):
+                ptr += 1
+            if ptr < len(bucket):
+                _accept(bucket[ptr])
+                ptr += 1
+                added_in_round = True
+            pointers[cid] = ptr
+        if not added_in_round:
+            break
+
+    return selected
 
 #core function to perform raster feature extraction and train test split for machine learning tuning
 class FeatureExtraction:
@@ -185,11 +289,12 @@ class FeatureExtraction:
         return training_pixels, testing_pixels
     ############################## 2. Strafied Random Split ###########################
     # Conduct stratified train and test split, ideal for proportional split of the data
-    def stratified_split (self, roi, image, class_prop, pixel_size= 30, train_ratio = 0.7, seed=0, tile_scale=16):
+    def stratified_split (self, roi, image, class_prop, pixel_size= 30, train_ratio = 0.7, seed=0, tile_scale=16, keep_geometries=False):
         """
         Used stratified random split to partitioned the original sample data into training and testing data used for model development
         Args:
             Split the region of interest using a stratified random approach, which use class label as basis for splitting
+            keep_geometries: retain sampled pixel centres for candidate exclusions.
             roi: ee.FeatureCollection (original region of interest)
             class_prop: Class property (column) contain unique class ID
             tran_ratio: ratio for train-test split (usually 70% for training and 50% for testing)
@@ -220,11 +325,13 @@ class FeatureExtraction:
                             collection=train_fc,
                             properties = [class_prop],
                             scale = pixel_size,
+                            geometries=keep_geometries,
                             tileScale = tile_scale)
         test_pix = image.sampleRegions(
                             collection = test_fc,
                             properties = [class_prop],
                             scale = pixel_size,
+                            geometries=keep_geometries,
                             tileScale = tile_scale
         )
   
@@ -491,7 +598,10 @@ class Generate_LULC:
                                 class_names: Optional[Any] = None,
                                 spatial_smoothing: bool = False,
                                 smoothing_radius: int = 1,
-                                smoothing_sigma: float = 1.0):
+                                smoothing_sigma: float = 1.0,
+                                include_uncertainty: bool = False, #uncertainty / model confusion entry point
+                                include_entropy: bool = False,
+                                include_ranking: bool = False):
         """
         Perform soft (probabilistic) multi-class land cover classification.
 
@@ -499,8 +609,8 @@ class Generate_LULC:
         - ``'ovr'`` (default, backwards-compatible): One-vs-Rest binary Random Forest
           classifiers per class (Saah et al., 2020).
         - ``'multiprobability'``: A single Random Forest classifier with
-          ``setOutputMode('MULTIPROBABILITY')``, ideal for fast execution and
-          cross-period Model Transfer.
+          ``setOutputMode('MULTIPROBABILITY')``, ideal for fast execution,
+          spatial uncertainty diagnostics, and cross-period Model Transfer.
 
         Parameters
         ----------
@@ -515,25 +625,41 @@ class Generate_LULC:
         ntrees, v_split, min_leaf, seed :
             Random Forest hyperparameters.
         probability_scale : int, default=100
-            Scale multiplier applied before rounding probabilities to byte.
+            Output scale. Scores use uint8 through 255 and int32 above 255.
         mode : {'ovr', 'multiprobability'}, default='ovr'
             Soft classification engine.
         return_model : bool, default=False
             When True, returns ``(result_image, model_info)``.
+        include_uncertainty : bool, default=False
+            When True (requires ``mode='multiprobability'``), appends margin-based
+            ``'confusion'`` (``1 - (P1 - P2)`` scaled ``0..probability_scale``,
+            higher = more confused) and ``'runner_up'`` (2nd-most-likely class ID).
+        include_ranking : bool, default=False
+            Add unrounded confusion_rank for candidate ranking.
+        include_entropy : bool, default=False
+            When True (requires ``mode='multiprobability'``), appends normalized
+            Shannon entropy ``'entropy'`` (scaled ``0..probability_scale``).
 
         Returns
         -------
         ee.Image or tuple(ee.Image, dict)
-            Stacked probability bands (`prob_<id>`) plus optional `'classification'`
-            and `'confidence'` bands.
+            Stacked probability bands (`prob_<id>`) plus optional `'classification'`,
+            `'confidence'`, `'confusion'`, `'runner_up'`, and `'entropy'` bands.
         """
         # parameters and input valdiation
         if not isinstance(training_data, ee.FeatureCollection):
             raise ValueError("training_data must be an ee.FeatureCollection")
         if not isinstance(image, ee.Image):
             raise ValueError("image must be an ee.Image")
+        self._check_scale(probability_scale)
         if mode not in ('ovr', 'multiprobability'):
             raise ValueError(f"mode must be 'ovr' or 'multiprobability', got '{mode}'")
+        if include_ranking and not include_uncertainty:
+            raise ValueError("include_ranking requires include_uncertainty=True")
+        if mode == 'ovr' and (include_uncertainty or include_entropy):
+            raise ValueError(
+                "include_uncertainty and include_entropy require mode='multiprobability'."
+            )
         #if for some reason var split is not specified, used 
         if v_split is None:
             v_split = ee.Number(image.bandNames().size()).sqrt().ceil()
@@ -571,16 +697,29 @@ class Generate_LULC:
                 spatial_smoothing=spatial_smoothing,
                 smoothing_radius=smoothing_radius,
                 smoothing_sigma=smoothing_sigma,
+                include_uncertainty=include_uncertainty,
+                include_entropy=include_entropy,
+                include_ranking=include_ranking,
             )
             #return the trained model for model transfer process
             if return_model:
-                return stacked, {
+                model_info: Dict[str, Any] = {
                     'model': trained_model,
                     'class_ids': class_ids,
                     'prob_band_names': prob_band_names,
                     'prob_band_map': prob_band_map,
                     'mode': 'multiprobability',
                 }
+                if include_uncertainty or include_entropy:
+                    uncertainty_bands: List[str] = []
+                    if include_uncertainty:
+                        uncertainty_bands.extend(['confusion', 'runner_up'])
+                    if include_ranking:
+                        uncertainty_bands.append('confusion_rank')
+                    if include_entropy:
+                        uncertainty_bands.append('entropy')
+                    model_info['uncertainty_bands'] = uncertainty_bands
+                return stacked, model_info
             return stacked
 
         # Get distinct classes ID from the training data. It should be noted that unique ID should be in integer, since 
@@ -620,7 +759,7 @@ class Generate_LULC:
             )
             # Apply to the image and get the probability layer
             # (probability 1 represent the confidence of a pixel belonging to target class)
-            prob_img = image.classify(trained).multiply(probability_scale).round().byte()
+            prob_img = self._encode_scores(image.classify(trained), probability_scale)
             #rename the bands
             #Ensure class_id is integer. 
             class_id_str = class_id.int().format()
@@ -650,8 +789,8 @@ class Generate_LULC:
                     )
                 )
                 .round()
-                .byte()
             )
+            prob_stack = prob_stack.byte() if probability_scale <= 255 else prob_stack.toInt()
 
         #if final map  is not needed, the functin will return prob bands only
         if not include_final_map:
@@ -675,6 +814,619 @@ class Generate_LULC:
         if return_model:
             return stacked, {'mode': 'ovr', 'class_list': class_list}
         return stacked
+    @staticmethod
+    def _check_scale(scale: int) -> None:
+        if isinstance(scale, bool) or not isinstance(scale, int) or not 1 <= scale <= 2_147_483_647:
+            raise ValueError("probability_scale must be an integer from 1 to 2147483647")
+
+    @staticmethod
+    def _encode_scores(scores: ee.Image, scale: int) -> ee.Image:
+        scaled = scores.toDouble().multiply(scale).round()
+        return scaled.byte() if scale <= 255 else scaled.toInt()
+
+    @staticmethod
+    def _normalise_scores(scores: ee.Image) -> ee.Image:
+        # Fractional spatial coverage must not weight the class dimension.
+        total = scores.reduce(ee.Reducer.sum().unweighted())
+        return scores.updateMask(total.gt(0)).divide(total)
+
+    def _compute_entropy_band(
+        self,
+        p_norm: ee.Image,
+        num_classes: int,
+        probability_scale: int = 100,
+        mask_source: Optional[ee.Image] = None,
+    ) -> ee.Image:
+        """Compute normalized Shannon entropy (`0..probability_scale`) from normalized probabilities."""
+        if num_classes <= 1:
+            base = ee.Image.constant(0)
+            base = base.byte() if probability_scale <= 255 else base.toInt()
+            if mask_source is not None:
+                base = base.updateMask(mask_source.mask())
+            return base.rename('entropy')
+
+        safe_log = p_norm.where(p_norm.lte(0), 1.0).log()
+        raw_entropy = p_norm.multiply(safe_log).multiply(-1.0).reduce(ee.Reducer.sum().unweighted())
+        entropy = raw_entropy.divide(math.log(num_classes)).clamp(0.0, 1.0)
+        return self._encode_scores(entropy, probability_scale).rename('entropy')
+
+    def compute_uncertainty_layers(
+        self,
+        prob_stack: ee.Image,
+        class_ids: Sequence[int],
+        probability_scale: int = 100,
+        include_entropy: bool = False,
+        include_ranking: bool = False,
+    ) -> ee.Image:
+        """
+        Derive spatial uncertainty layers from a multi-class probability stack.
+
+        Builds a pure server-side Earth Engine expression graph 
+        returning a multi-band ``ee.Image`` containing:
+        - ``'confusion'`` (`uint8`, ``0..probability_scale``): margin-based confusion
+          ``round((1 - (P1 - P2)) * probability_scale)``, where ``0`` = strong
+          agreement and ``probability_scale`` (default ``100``) = maximally confused
+          (tie between top two classes).
+        - ``'runner_up'`` (`int32`): class ID of the second-highest probability class
+          (tie-safe: never equals the winning class when ``len(class_ids) >= 2``).
+        - ``'entropy'`` (`uint8`, ``0..probability_scale``, optional when
+          ``include_entropy=True``): normalized Shannon entropy
+          ``-sum(p_i * ln(p_i)) / ln(K) * probability_scale``.
+
+        Parameters
+        ----------
+        prob_stack : ee.Image
+            Multi-band probability image whose bands correspond 1-to-1 with
+            ``class_ids`` (works for both ``0..1`` float and ``0..100`` byte stacks).
+        class_ids : sequence of int
+            Ordered class IDs matching the band order of ``prob_stack``.
+        probability_scale : int, default=100
+            Integer scale for ``'confusion'`` and ``'entropy'``.
+        include_ranking : bool, default=False
+            Add unrounded confusion_rank for candidate ranking.
+        include_entropy : bool, default=False
+            If True, also compute and include the ``'entropy'`` band.
+
+        Returns
+        -------
+        ee.Image
+            Multi-band uncertainty image with ``['confusion', 'runner_up']`` (plus
+            ``'entropy'`` if ``include_entropy=True``).
+        """
+        if not isinstance(prob_stack, ee.Image):
+            raise ValueError("prob_stack must be an ee.Image")
+        ids = [int(c) for c in (class_ids or [])]
+        if not ids:
+            raise ValueError("class_ids must be a non-empty sequence of integer class IDs.")
+        self._check_scale(probability_scale)
+        p_norm = self._normalise_scores(prob_stack.toDouble())
+        num_classes = len(ids)
+        if num_classes == 1:
+            mask_ref = p_norm.select(0)
+            confusion_const = ee.Image.constant(0)
+            confusion_const = confusion_const.byte() if probability_scale <= 255 else confusion_const.toInt()
+            confusion = confusion_const.updateMask(mask_ref.mask()).rename('confusion')
+            runner_up = (
+                ee.Image.constant(ids[0])
+                .toInt()
+                .updateMask(mask_ref.mask())
+                .rename('runner_up')
+            )
+            layers: List[ee.Image] = [confusion, runner_up]
+            if include_ranking:
+                layers.append(confusion.toDouble().rename('confusion_rank'))
+            if include_entropy:
+                layers.append(
+                    self._compute_entropy_band(
+                        p_norm,
+                        num_classes=1,
+                        probability_scale=probability_scale,
+                        mask_source=mask_ref,
+                    )
+                )
+            return ee.Image.cat(layers)
+
+        prob_arr = p_norm.toArray()
+        max_prob_index = prob_arr.arrayArgmax().arrayGet(0)
+        p1 = prob_arr.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]).toFloat()
+
+        # Tie-safe runner-up: mask out the winning band index so exact ties pick a distinct 2nd class
+        masked_bands = [
+            p_norm.select(i).where(max_prob_index.eq(i), -1.0)
+            for i in range(num_classes)
+        ]
+        second_arr = ee.Image.cat(masked_bands).toArray()
+        runner_up_idx = second_arr.arrayArgmax().arrayGet(0)
+        runner_up = (
+            runner_up_idx
+            .remap(list(range(num_classes)), ids)
+            .toInt()
+            .rename('runner_up')
+        )
+        p2 = second_arr.arrayReduce(ee.Reducer.max(), [0]).arrayGet([0]).toFloat().max(0.0)
+
+        margin = p1.subtract(p2)
+        inverse_margin = ee.Image.constant(1.0).subtract(margin).clamp(0.0, 1.0)
+        confusion = self._encode_scores(inverse_margin, probability_scale).rename('confusion')
+
+        layers = [confusion, runner_up]
+        if include_ranking:
+            layers.append(inverse_margin.multiply(probability_scale).rename('confusion_rank'))
+        if include_entropy:
+            layers.append(
+                self._compute_entropy_band(
+                    p_norm,
+                    num_classes=num_classes,
+                    probability_scale=probability_scale,
+                )
+            )
+        return ee.Image.cat(layers)
+    
+    #function to summarize confusion layer
+    #provide complementary information regarding class confusion aside from model class accuracy
+    #highlighting the test data which often not enough to capture overall map's quality
+    def summarize_class_confusion(
+        self,
+        classification_img: ee.Image,
+        confusion_img: ee.Image,
+        aoi: Any,
+        scale: int = 30,
+        class_names: Optional[Any] = None,
+        classification_band: str = 'classification',
+        confusion_band: str = 'confusion',
+        max_pixels: float = 1e9,
+        tile_scale: int = 4,
+        analysis_projection: Optional[ee.Projection] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Compute wall-to-wall per-class mean confusion across an Area of Interest.
+
+        Runs a single grouped Earth Engine ``reduceRegion`` call (``bestEffort=True``)
+        over ``classification_img`` and ``confusion_img`` so users can identify which
+        mapped land cover classes exhibit the highest spatial confusion.
+
+        Parameters
+        ----------
+        classification_img : ee.Image
+            Image containing the categorical ``classification_band`` (can be the
+            same multi-band image passed as ``confusion_img``).
+        confusion_img : ee.Image
+            Image containing the ``confusion_band`` (e.g. ``'confusion'`` in ``0..100``).
+        aoi : ee.Geometry or ee.FeatureCollection
+            Area of Interest over which to aggregate per-class confusion.
+        analysis_projection : ee.Projection, optional
+            Full grid. Overrides scale and uses pixel-centre reductions without coarsening.
+        scale : int, default=30
+            Spatial resolution in meters for ``reduceRegion``.
+        class_names : dict, pandas.DataFrame, or list of dict, optional
+            Land cover scheme used to map integer class IDs to human-readable names.
+        classification_band : str, default='classification'
+            Band name containing categorical class IDs.
+        confusion_band : str, default='confusion'
+            Band name containing confusion values.
+        max_pixels : float, default=1e9
+            ``maxPixels`` safeguard passed to ``reduceRegion``.
+        tile_scale : int, default=4
+            ``tileScale`` memory safeguard passed to ``reduceRegion``.
+
+        Returns
+        -------
+        list of dict
+            Per-class summary records sorted by ``mean_confusion`` descending:
+            ``[{'class_id': int, 'class_name': str, 'mean_confusion': float, 'pixel_count': int}, ...]``.
+        """
+        if not isinstance(classification_img, ee.Image):
+            raise ValueError("classification_img must be an ee.Image")
+        if not isinstance(confusion_img, ee.Image):
+            raise ValueError("confusion_img must be an ee.Image")
+        if analysis_projection is not None and not isinstance(analysis_projection, ee.Projection):
+            raise ValueError("analysis_projection must be an ee.Projection")
+        if scale <= 0:
+            raise ValueError(f"scale must be positive, got {scale}.")
+
+        region = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+
+        conf_band = confusion_img.select(confusion_band).toFloat().rename('confusion')
+        cls_band = classification_img.select(classification_band).toInt().rename('class_id')
+        combined = conf_band.addBands(cls_band)
+
+        # Use the same pixel-centre rule as grid sampling, including at AOI edges.
+        mean = ee.Reducer.mean()
+        if analysis_projection is not None:
+            mean = mean.unweighted()
+        grouped_reducer = (
+            mean.combine(reducer2=ee.Reducer.count(), sharedInputs=True)
+            .group(groupField=1, groupName='class_id')
+        )
+
+        grid = {"scale": scale} if analysis_projection is None else {"crs": analysis_projection}
+        raw_result = combined.reduceRegion(
+            reducer=grouped_reducer,
+            geometry=region,
+            **grid,
+            maxPixels=max_pixels,
+            bestEffort=analysis_projection is None,
+            tileScale=tile_scale,
+        ).getInfo() or {}
+
+        groups = raw_result.get('groups') or []
+        name_map = extract_class_name_map(class_names)
+
+        summary: List[Dict[str, Any]] = []
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            raw_cid = group.get('class_id')
+            mean_val = group.get('mean', group.get(f'{confusion_band}_mean', group.get('confusion_mean')))
+            if raw_cid is None or mean_val is None:
+                continue
+            count_val = group.get('count', group.get(f'{confusion_band}_count', group.get('confusion_count', 0)))
+            cid = int(round(float(raw_cid)))
+            summary.append({
+                'class_id': cid,
+                'class_name': name_map.get(cid, f'Class {cid}'),
+                'mean_confusion': round(float(mean_val), 2),
+                'pixel_count': int(round(float(count_val or 0))),
+            })
+
+        summary.sort(key=lambda row: (-row['mean_confusion'], row['class_id']))
+        return summary
+    @staticmethod
+    def _exclude_sites(mask, sites, radius_m, exclude_labelled_pixels):
+        # Geometry-free training samples must not silently bypass exclusions.
+        points = sites.filter(ee.Filter.notNull(['.geo'])).map(
+            lambda f: f.set('_point', ee.String(f.geometry().type()).compareTo('Point'))
+        ).filter(ee.Filter.eq('_point', 0))
+        count, point_count = ee.List([sites.size(), points.size()]).getInfo()
+        if count != point_count:
+            raise ValueError("Reference sites need point geometries. Use keep_geometries=True.")
+        if not count:
+            return mask
+        if exclude_labelled_pixels:
+            occupied = ee.Image.constant(0).byte().paint(sites, 1)
+            mask = mask.And(occupied.eq(0))
+        if radius_m > 0:
+            # ponytail: EE distance() snaps points to the raster grid (~1-pixel tolerance); add client-side Haversine filter on candidates if sub-pixel buffers are ever needed.
+            # Outside the search radius EE masks the distance, so those sites are eligible.
+            nearby = sites.distance(searchRadius=radius_m, maxError=0.1).lt(radius_m).unmask(0)
+            mask = mask.And(nearby.Not())
+        return mask
+
+    #generate suggested sample sites
+    def suggest_sample_sites(
+        self,
+        uncertainty_img: ee.Image,
+        classification_img: ee.Image,
+        aoi: Any,
+        scale: int = 30,
+        n_samples: int = 30,
+        min_distance_m: Optional[float] = None,
+        strategy: str = 'stratified_uncertainty',
+        runner_up_img: Optional[ee.Image] = None,
+        uncertainty_band: str = 'confusion',
+        classification_band: str = 'classification',
+        runner_up_band: str = 'runner_up',
+        confusion_threshold: Optional[float] = None,
+        uncertainty_quantile: float = 0.8,
+        class_names: Optional[Any] = None,
+        target_classes: Optional[Sequence[int]] = None,
+        oversample_factor: int = 15,
+        max_candidates: int = 2000,
+        seed: int = 0,
+        tile_scale: int = 4,
+        max_pixels: float = 1e9,
+        return_ee: bool = False,
+        ranking_band: Optional[str] = None,
+        existing_training_sites: Optional[ee.FeatureCollection] = None,
+        validation_sites: Optional[ee.FeatureCollection] = None,
+        min_distance_training_m: float = 0,
+        min_distance_validation_m: float = 0,
+        exclude_labelled_pixels: bool = True,
+        analysis_projection: Optional[ee.Projection] = None,
+    ) -> Any:
+        """
+        Suggest spatially distributed, high-confusion candidate sites for active learning.
+
+        Masks pixels above ``confusion_threshold`` (or the AOI-wide ``uncertainty_quantile``
+        when ``confusion_threshold`` is ``None``), draws a bounded oversampled candidate
+        pool in a single Earth Engine sampling call (``stratifiedSample`` for
+        ``'stratified_uncertainty'``, ``sample`` for ``'top_uncertainty'``), and applies
+        deterministic greedy spatial-spacing and class stratification on the client.
+
+        Parameters
+        ----------
+        uncertainty_img : ee.Image
+            Image containing ``uncertainty_band`` (e.g. ``'confusion'`` in ``0..100``).
+        classification_img : ee.Image
+            Image containing ``classification_band`` (can be the same multi-band
+            image as ``uncertainty_img``).
+        aoi : ee.Geometry or ee.FeatureCollection
+            Area of Interest from which candidate sites are sampled.
+        analysis_projection : ee.Projection, optional
+            Full grid. Overrides scale and uses pixel-centre reductions without coarsening.
+        scale : int, default=30
+            Sampling resolution in meters.
+        n_samples : int, default=30
+            Maximum number of candidate sites to return.
+        min_distance_m : float, optional
+            Minimum great-circle distance (meters) between any two suggested sites.
+            Defaults to ``max(scale * 10, 300)`` meters.
+        strategy : {'stratified_uncertainty', 'top_uncertainty'}, default='stratified_uncertainty'
+            Selection strategy (balanced round-robin across classes vs. global top).
+        runner_up_img : ee.Image, optional
+            Optional image containing ``runner_up_band`` (e.g. ``'runner_up'``).
+            When provided, each site includes ``runner_up_class`` and
+            ``runner_up_class_name``.
+        existing_training_sites, validation_sites : ee.FeatureCollection, optional
+            Labelled point collections on the sampling grid.
+        min_distance_training_m, min_distance_validation_m : float, default=0
+            Independent exclusion radii in metres, applied before drawing candidates.
+            Evaluated on the raster grid via Earth Engine ``distance()``, so boundary
+            distances carry up to ~1 pixel of grid-snapping tolerance.
+        exclude_labelled_pixels : bool, default=True
+            Exclude cells occupied by supplied points even at zero radius.
+        ranking_band : str, optional
+            Unrounded scores for ranking only. Eligibility uses uncertainty_band.
+        uncertainty_band : str, default='confusion'
+            Band name holding uncertainty/confusion values.
+        classification_band : str, default='classification'
+            Band name holding predicted categorical class IDs.
+        runner_up_band : str, default='runner_up'
+            Band name holding 2nd-most-likely class IDs.
+        confusion_threshold : float, optional
+            Explicit minimum uncertainty value required for a pixel to be eligible.
+            If ``None``, uses ``uncertainty_quantile`` computed server-side.
+        uncertainty_quantile : float, default=0.8
+            Quantile in ``[0.0, 1.0)`` used when ``confusion_threshold`` is ``None``
+            (e.g., ``0.8`` selects from the top 20% most confused pixels).
+        class_names : dict, pandas.DataFrame, or list of dict, optional
+            Land cover scheme used to attach ``predicted_class_name`` and
+            ``runner_up_class_name``.
+        target_classes : sequence of int, optional
+            Optional subset of predicted class IDs to restrict candidate suggestions to.
+        oversample_factor : int, default=15
+            Multiplier controlling how many raw candidate pixels are drawn before
+            applying ``min_distance_m`` suppression.
+        max_candidates : int, default=2000
+            Upper bound on raw candidate features transferred from Earth Engine.
+        seed : int, default=0
+            Random seed for reproducible Earth Engine sampling.
+        tile_scale : int, default=4
+            ``tileScale`` safeguard for ``reduceRegion`` and sampling calls.
+        max_pixels : float, default=1e9
+            ``maxPixels`` safeguard for quantile ``reduceRegion``.
+        return_ee : bool, default=False
+            When True, returns ``(gdf, ee.FeatureCollection)`` instead of ``gdf``.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame or tuple(geopandas.GeoDataFrame, ee.FeatureCollection)
+            EPSG:4326 point GeoDataFrame with columns:
+            ``['priority_rank', 'predicted_class', 'predicted_class_name',
+            'runner_up_class', 'runner_up_class_name', 'confusion_score', 'geometry']``.
+            Returns an empty GeoDataFrame with the same schema when no pixels match.
+            An explicit grid is recorded in gdf.attrs["analysis_grid"].
+            See gdf.attrs["sampling_report"] for shortfalls and missing target classes.
+        """
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        if not isinstance(uncertainty_img, ee.Image):
+            raise ValueError("uncertainty_img must be an ee.Image")
+        if not isinstance(classification_img, ee.Image):
+            raise ValueError("classification_img must be an ee.Image")
+        if runner_up_img is not None and not isinstance(runner_up_img, ee.Image):
+            raise ValueError("runner_up_img must be an ee.Image or None")
+        if analysis_projection is not None and not isinstance(analysis_projection, ee.Projection):
+            raise ValueError("analysis_projection must be an ee.Projection")
+        if scale <= 0:
+            raise ValueError(f"scale must be positive, got {scale}.")
+        if n_samples <= 0:
+            raise ValueError(f"n_samples must be positive, got {n_samples}.")
+        if strategy not in ('stratified_uncertainty', 'top_uncertainty'):
+            raise ValueError(
+                f"strategy must be 'stratified_uncertainty' or 'top_uncertainty', got '{strategy}'."
+            )
+        if not (0.0 <= uncertainty_quantile < 1.0):
+            raise ValueError(
+                f"uncertainty_quantile must be in [0.0, 1.0), got {uncertainty_quantile}."
+            )
+        if oversample_factor <= 0:
+            raise ValueError(f"oversample_factor must be positive, got {oversample_factor}.")
+        if max_candidates <= 0:
+            raise ValueError(f"max_candidates must be positive, got {max_candidates}.")
+
+        reduction_grid = {"scale": scale}
+        sampling_grid = {"scale": scale}
+        if analysis_projection is not None:
+            reduction_grid = {"crs": analysis_projection}
+            sampling_grid = {"projection": analysis_projection}
+            if min_distance_m is None:
+                scale = analysis_projection.nominalScale().getInfo()
+        min_dist = float(max(scale * 10, 300)) if min_distance_m is None else float(min_distance_m)
+        if min_dist < 0:
+            raise ValueError(f"min_distance_m must be non-negative, got {min_dist}.")
+
+        exclusions = [
+            ("existing_training_sites", existing_training_sites, min_distance_training_m),
+            ("validation_sites", validation_sites, min_distance_validation_m),
+        ]
+        for name, sites, radius in exclusions:
+            if not math.isfinite(radius) or radius < 0:
+                raise ValueError(f"Exclusion distance for {name} must be finite and non-negative")
+            if sites is None and radius:
+                raise ValueError(f"Supply {name} for a positive exclusion distance")
+            if sites is not None and not isinstance(sites, ee.FeatureCollection):
+                raise ValueError(f"{name} must be an ee.FeatureCollection")
+
+        output_cols = [
+            'priority_rank',
+            'predicted_class',
+            'predicted_class_name',
+            'runner_up_class',
+            'runner_up_class_name',
+            'confusion_score',
+        ]
+
+        def _report(frame):
+            missing = sorted(set(target_ids or []) - set(frame["predicted_class"]))
+            shortfall = n_samples - len(frame)
+            frame.attrs["sampling_report"] = {
+                "requested": n_samples, "selected": len(frame),
+                "shortfall": shortfall, "missing_target_classes": missing,
+            }
+            if analysis_projection is not None:
+                frame.attrs["analysis_grid"] = analysis_projection.getInfo()
+            if shortfall or missing:
+                logger.warning("Selected %s of %s sites. Missing requested classes %s. "
+                               "Constraints retained.", len(frame), n_samples, missing)
+            return frame
+
+        def _empty_result():
+            empty_gdf = gpd.GeoDataFrame(columns=output_cols, geometry=[], crs='EPSG:4326')
+            _report(empty_gdf)
+            if return_ee:
+                return empty_gdf, ee.FeatureCollection([])
+            return empty_gdf
+
+        target_ids: Optional[List[int]] = None
+        if target_classes is not None:
+            target_ids = sorted({int(c) for c in target_classes})
+            if not target_ids:
+                return _empty_result()
+
+        region = aoi.geometry() if isinstance(aoi, ee.FeatureCollection) else aoi
+
+        conf_band = uncertainty_img.select(uncertainty_band).toFloat().rename('confusion_score')
+        cls_band = classification_img.select(classification_band).toInt().rename('predicted_class')
+        rank_scores = (uncertainty_img.select(ranking_band).rename('confusion_score')
+                       if ranking_band else conf_band)
+        stack = rank_scores.addBands(cls_band)
+        if runner_up_img is not None:
+            ru_band = runner_up_img.select(runner_up_band).toInt().rename('runner_up_class')
+            stack = stack.addBands(ru_band)
+
+        if confusion_threshold is not None:
+            high_conf_mask = conf_band.gte(float(confusion_threshold))
+        elif uncertainty_quantile > 0.0:
+            pct = float(uncertainty_quantile) * 100.0
+            percentile = ee.Reducer.percentile([pct])
+            if analysis_projection is not None:
+                percentile = percentile.unweighted()
+            pct_stats = conf_band.reduceRegion(
+                reducer=percentile,
+                geometry=region,
+                **reduction_grid,
+                maxPixels=max_pixels,
+                bestEffort=analysis_projection is None,
+                tileScale=tile_scale,
+            )
+            raw_val = ee.Algorithms.If(pct_stats.values().size().gt(0), pct_stats.values().get(0), None)
+            threshold_num = ee.Number(ee.Algorithms.If(ee.Algorithms.IsEqual(raw_val, None), 1e9, raw_val))
+            high_conf_mask = conf_band.gte(threshold_num)
+        else:
+            high_conf_mask = conf_band.mask()
+
+        if target_ids is not None:
+            class_mask = cls_band.eq(target_ids[0])
+            for cid in target_ids[1:]:
+                class_mask = class_mask.Or(cls_band.eq(cid))
+            high_conf_mask = high_conf_mask.And(class_mask)
+
+        for _, sites, radius in exclusions:
+            if sites is not None and (exclude_labelled_pixels or radius):
+                high_conf_mask = self._exclude_sites(high_conf_mask, sites, radius, exclude_labelled_pixels)
+
+        masked_stack = stack.updateMask(high_conf_mask)
+        pool_size = min(max(int(n_samples) * int(oversample_factor), int(n_samples)), int(max_candidates))
+
+        if strategy == 'stratified_uncertainty':
+            est_classes = len(target_ids) if target_ids is not None else 5
+            per_class_pool = max(1, min(math.ceil(pool_size / max(est_classes, 1)), 250))
+            sampled_fc = masked_stack.stratifiedSample(
+                numPoints=per_class_pool,
+                classBand='predicted_class',
+                region=region,
+                **sampling_grid,
+                seed=seed,
+                dropNulls=True,
+                geometries=True,
+                tileScale=tile_scale,
+            ).limit(int(max_candidates))
+        else:
+            sampled_fc = masked_stack.sample(
+                region=region,
+                **sampling_grid,
+                numPixels=pool_size,
+                seed=seed,
+                dropNulls=True,
+                geometries=True,
+                tileScale=tile_scale,
+            )
+
+        raw_fc = sampled_fc.getInfo() or {}
+        features = raw_fc.get('features') or []
+        if not features:
+            return _empty_result()
+
+        candidates: List[Dict[str, Any]] = []
+        for feat in features:
+            if not isinstance(feat, dict):
+                continue
+            geom = feat.get('geometry') or {}
+            coords = geom.get('coordinates') or []
+            props = feat.get('properties') or {}
+            if len(coords) < 2:
+                continue
+            if props.get('predicted_class') is None or props.get('confusion_score') is None:
+                continue
+            raw_ru = props.get('runner_up_class')
+            candidates.append({
+                'lon': float(coords[0]),
+                'lat': float(coords[1]),
+                'predicted_class': int(round(float(props['predicted_class']))),
+                'runner_up_class': int(round(float(raw_ru))) if raw_ru is not None else None,
+                'confusion_score': float(props['confusion_score']),
+            })
+
+        selected = select_spaced_candidates(
+            candidates=candidates,
+            n_samples=n_samples,
+            min_distance_m=min_dist,
+            strategy=strategy,
+            seed=seed,
+        )
+        if not selected:
+            return _empty_result()
+
+        name_map = extract_class_name_map(class_names)
+        records: List[Dict[str, Any]] = []
+        geometries: List[Any] = []
+        ee_features: List[Any] = []
+
+        for rec in selected:
+            pred_id = int(rec['predicted_class'])
+            ru_id = rec.get('runner_up_class')
+            row = {
+                'priority_rank': int(rec['priority_rank']),
+                'predicted_class': pred_id,
+                'predicted_class_name': name_map.get(pred_id, f'Class {pred_id}'),
+                'runner_up_class': int(ru_id) if ru_id is not None else None,
+                'runner_up_class_name': (
+                    name_map.get(int(ru_id), f'Class {int(ru_id)}') if ru_id is not None else None
+                ),
+                'confusion_score': round(float(rec['confusion_score']), 2),
+            }
+            records.append(row)
+            geometries.append(Point(rec['lon'], rec['lat']))
+            if return_ee:
+                ee_features.append(ee.Feature(ee.Geometry.Point([rec['lon'], rec['lat']]), row))
+
+        gdf = gpd.GeoDataFrame(records, geometry=geometries, crs='EPSG:4326')
+        _report(gdf)
+        if return_ee:
+            return gdf, ee.FeatureCollection(ee_features)
+        return gdf
 
     def classify_with_model(
         self,
@@ -688,17 +1440,29 @@ class Generate_LULC:
         spatial_smoothing: bool = False,
         smoothing_radius: int = 1,
         smoothing_sigma: float = 1.0,
+        include_uncertainty: bool = False,
+        include_entropy: bool = False,
+        include_ranking: bool = False,
     ) -> ee.Image:
         """
         Apply a previously trained ``ee.Classifier`` (hard or MULTIPROBABILITY)
-        to a target ``ee.Image`` predictor stack (used for Model Transfer).
+        to a target ``ee.Image`` predictor stack (used for Model Transfer and
+        single-period soft classification with optional spatial uncertainty layers).
+        Smoothing changes only classification. With smoothing and a final map,
+        model_classification identifies the original winner for diagnostics.
         """
         if not isinstance(image, ee.Image):
             raise ValueError("image must be an ee.Image")
         if mode not in ('hard', 'soft', 'multiprobability'):
             raise ValueError(f"mode must be 'hard', 'soft', or 'multiprobability', got '{mode}'")
+        if include_ranking and not include_uncertainty:
+            raise ValueError("include_ranking requires include_uncertainty=True")
         #if hard classification is used, use img classify
         if mode == 'hard':
+            if include_uncertainty or include_entropy:
+                raise ValueError(
+                    "include_uncertainty and include_entropy require mode='soft' or mode='multiprobability'."
+                )
             return image.classify(trained_model)
 
         if not class_ids:
@@ -706,44 +1470,44 @@ class Generate_LULC:
         #if multiprobability is used, follow this workflow
         sorted_ids = sorted(int(c) for c in class_ids)
         prob_band_names, _ = build_prob_band_names(sorted_ids, class_names=class_names)
-        raw_prob_img = image.classify(trained_model)
-        prob_stack = (
-            raw_prob_img
-            .arrayFlatten([prob_band_names])
-            .multiply(probability_scale)
-            .round()
-            .byte()
-        )
-        if spatial_smoothing:
-            prob_stack = (
-                prob_stack.toFloat()
-                .convolve(
-                    ee.Kernel.gaussian(
-                        radius=smoothing_radius,
-                        sigma=smoothing_sigma,
-                        units='pixels',
-                        normalize=True,
-                    )
-                )
-                .round()
-                .byte()
-            )
-        if not include_final_map:
+        self._check_scale(probability_scale)
+        scores = image.classify(trained_model).arrayFlatten([prob_band_names])
+        scores = scores.updateMask(scores.reduce(ee.Reducer.max()).gt(0))
+        prob_stack = self._encode_scores(scores, probability_scale)
+        if not include_final_map and not include_uncertainty and not include_entropy:
             return prob_stack
 
-        max_prob_index = prob_stack.toArray().arrayArgmax().arrayGet(0)
-        final_lc = (
-            max_prob_index
-            .remap(list(range(len(sorted_ids))), sorted_ids)
-            .rename('classification')
-        )
-        max_confidence = (
-            prob_stack.toArray()
-            .arrayReduce(ee.Reducer.max(), [0])
-            .arrayGet([0])
-            .rename('confidence')
-        )
-        return prob_stack.addBands([final_lc, max_confidence])
+        extra_bands: List[ee.Image] = []
+        if include_final_map:
+            def winner(stack: ee.Image) -> ee.Image:
+                index = stack.toArray().arrayArgmax().arrayGet(0)
+                return index.remap(list(range(len(sorted_ids))), sorted_ids)
+
+            # Only the displayed map uses neighbourhood evidence.
+            mapped = scores
+            if spatial_smoothing:
+                kernel = ee.Kernel.gaussian(
+                    radius=smoothing_radius, sigma=smoothing_sigma,
+                    units='pixels', normalize=True,
+                )
+                mapped = scores.convolve(kernel).updateMask(scores.select(0).mask().gt(0))
+            extra_bands.append(winner(mapped).rename('classification'))
+            confidence = self._encode_scores(scores.reduce(ee.Reducer.max()), probability_scale)
+            extra_bands.append(confidence.rename('confidence'))
+            if spatial_smoothing:
+                extra_bands.append(winner(scores).rename('model_classification'))
+
+        if include_uncertainty:
+            extra_bands.append(self.compute_uncertainty_layers(
+                scores, sorted_ids, probability_scale, include_entropy, include_ranking,
+            ))
+        elif include_entropy:
+            normalised = self._normalise_scores(scores.toDouble())
+            extra_bands.append(self._compute_entropy_band(
+                normalised, len(sorted_ids), probability_scale, normalised.select(0),
+            ))
+
+        return prob_stack.addBands(extra_bands)
         ############################# Feature importance ###########################
         #feature importance that can be used by hard or soft classification
     ## System Response 6.3 Model Evaluation
@@ -848,11 +1612,8 @@ class Generate_LULC:
             'class_ids': sorted_ids,
         }
 
-    def evaluate_model(
-        self,
-        trained_model,
-        test_data,
-        class_property,
+    #core function to calculate model accuracy / quality
+    def evaluate_model(self, trained_model, test_data, class_property,
         is_multiprobability: bool = False,
         class_ids: Optional[List[int]] = None,
         include_log_loss: bool = False,
@@ -1024,8 +1785,7 @@ class Generate_LULC:
         ).toInt()
 
         # ---------------------------------
-        # Check class presence in AOI
-        # ---------------------------------
+        #Check class presence in AOI
         histogram_dict = final_map.reduceRegion(
             reducer=ee.Reducer.frequencyHistogram(),
             geometry=classification_map.geometry(),
@@ -1195,6 +1955,8 @@ class Generate_LULC:
         spatial_smoothing: bool = False,
         smoothing_radius: int = 1,
         smoothing_sigma: float = 1.0,
+        include_uncertainty: bool = False,
+        include_entropy: bool = False,
     ) -> Dict[str, Any]:
         """
         Run multitemporal Random Forest classification across N >= 2 periods in either
@@ -1272,6 +2034,8 @@ class Generate_LULC:
                         spatial_smoothing=spatial_smoothing,
                         smoothing_radius=smoothing_radius,
                         smoothing_sigma=smoothing_sigma,
+                        include_uncertainty=include_uncertainty,
+                        include_entropy=include_entropy,
                     ))
                     trained_model = model_info.get('model')
                     cids = model_info.get('class_ids')
@@ -1341,6 +2105,8 @@ class Generate_LULC:
                     spatial_smoothing=spatial_smoothing,
                     smoothing_radius=smoothing_radius,
                     smoothing_sigma=smoothing_sigma,
+                    include_uncertainty=include_uncertainty,
+                    include_entropy=include_entropy,
                 ))
                 ref_model = model_info['model']
                 ref_cids = model_info['class_ids']
@@ -1385,6 +2151,8 @@ class Generate_LULC:
                     spatial_smoothing=spatial_smoothing,
                     smoothing_radius=smoothing_radius,
                     smoothing_sigma=smoothing_sigma,
+                    include_uncertainty=include_uncertainty,
+                    include_entropy=include_entropy,
                 )
                 models[label] = ref_model
                 if ref_cids is not None:
