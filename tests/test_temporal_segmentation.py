@@ -374,3 +374,237 @@ class TestPixelTrajectoryDiagnostics:
         with pytest.raises(ValueError, match="temporal_segmentation"):
             comp.plot_trajectory_from_result({"composites": {}}, (120.0, -9.6))
 
+
+class TestActiveSegmentModeOptionA:
+    @staticmethod
+    def _seg_chainable(name: str = "img") -> MagicMock:
+        img = _chainable_image(name)
+        for method in ("toInt", "gt", "lt", "And", "Or", "abs", "arrayReduce", "addBands"):
+            getattr(img, method).return_value = img
+        return img
+
+    def test_segment_feature_bands_option_a_has_exact_30_bands(self):
+        from luma_ge.temporal_segmentation import (
+            SEGMENT_FEATURE_BANDS,
+            SEGMENT_INDICES,
+        )
+
+        assert SEGMENT_INDICES == ["NBR", "NDVI", "NDMI", "MNDWI"]
+        assert len(SEGMENT_FEATURE_BANDS) == 30
+        assert "NBR_start" in SEGMENT_FEATURE_BANDS
+        assert "MNDWI_rate" in SEGMENT_FEATURE_BANDS
+        assert "SWIR2_end" in SEGMENT_FEATURE_BANDS
+        assert SEGMENT_FEATURE_BANDS[-2:] == ["seg_dur", "seg_dsnr"]
+
+    @patch("luma_ge.temporal_segmentation.ee")
+    def test_compute_segment_index_bands_builds_four_normalized_differences(self, mock_ee):
+        from luma_ge.temporal_segmentation import _compute_segment_index_bands
+
+        img = self._seg_chainable("annual")
+        cat_img = self._seg_chainable("idx_cat")
+        mock_ee.Image.cat.return_value = cat_img
+
+        out = _compute_segment_index_bands(img)
+        assert out is cat_img
+        nd_calls = [c.args[0] for c in img.normalizedDifference.call_args_list]
+        assert nd_calls == [
+            ["NIR", "SWIR2"],
+            ["NIR", "RED"],
+            ["NIR", "SWIR1"],
+            ["GREEN", "SWIR1"],
+        ]
+
+        with pytest.raises(ValueError, match="Unsupported segment index"):
+            _compute_segment_index_bands(img, indices=["TCB"])
+
+    @patch("luma_ge.temporal_segmentation.ee")
+    def test_extract_segment_features_year_builds_30_segment_constant_bands(self, mock_ee):
+        from luma_ge.temporal_segmentation import SEGMENT_FEATURE_BANDS, SEGMENT_INDICES
+
+        lt_img = self._seg_chainable("lt_result")
+        const_img = self._seg_chainable("const")
+        cat_img = self._seg_chainable("seg_cat")
+        mock_ee.Image.side_effect = lambda x: x
+        mock_ee.Image.constant.return_value = const_img
+        mock_ee.Image.cat.return_value = cat_img
+
+        geom = MagicMock(name="aoi_geom")
+        out = LandTrendr_fit.extract_segment_features_year(
+            lt_result=lt_img,
+            target_year=2024,
+            years=list(range(2015, 2025)),
+            driver_index="NBR",
+            geometry=geom,
+        )
+        assert out is cat_img
+        selected = [c.args[0] for c in lt_img.select.call_args_list]
+        assert "LandTrendr" in selected
+        assert "rmse" in selected
+        for idx in SEGMENT_INDICES:
+            assert f"{idx}_fit" in selected
+        for b in LT_OPTICAL_BANDS:
+            assert f"{b}_fit" in selected
+
+        # Exactly 30 bands concatenated in Option A order
+        cat_bands = mock_ee.Image.cat.call_args.args[0]
+        assert len(cat_bands) == len(SEGMENT_FEATURE_BANDS) == 30
+        cat_img.clip.assert_called_with(geom)
+
+    @patch("luma_ge.temporal_segmentation.ensure_ee_initialized")
+    def test_generate_multitemporal_composites_segment_mode_preserves_optical_composites(
+        self, mock_init
+    ):
+        from luma_ge.temporal_segmentation import SEGMENT_FEATURE_BANDS
+
+        comp = LandTrendr_fit()
+        comp.build_annual_collection = MagicMock(return_value=(MagicMock(), {}))
+        comp.run_landtrendr = MagicMock(return_value=(MagicMock(), DEFAULT_LANDTRENDR_PARAMS))
+        comp.extract_fitted_composites = MagicMock(
+            return_value={"historical": "opt_2015", "baseline": "opt_2024"}
+        )
+        comp.extract_segment_features = MagicMock(
+            return_value={"historical": "seg_2015", "baseline": "seg_2024"}
+        )
+
+        res = comp.generate_multitemporal_composites(
+            aoi=MagicMock(),
+            periods=[
+                PeriodConfig(label="historical", start_date=2015, end_date=2015, sensor="L8_SR"),
+                PeriodConfig(label="baseline", start_date=2024, end_date=2024, sensor="L9_SR"),
+            ],
+            segmentation_mode="segment",
+            verbose=False,
+        )
+
+        # build_annual_collection received include_segment_indices=True
+        assert comp.build_annual_collection.call_args.kwargs["include_segment_indices"] is True
+        assert res["composites"] == {"historical": "seg_2015", "baseline": "seg_2024"}
+        assert res["optical_composites"] == {"historical": "opt_2015", "baseline": "opt_2024"}
+        assert res["common_bands"] == SEGMENT_FEATURE_BANDS
+        assert res["is_segment_features"] is True
+        assert res["temporal_segmentation"]["segmentation_mode"] == "segment"
+        assert res["temporal_segmentation"]["method"] == "landtrendr_segment"
+
+        with pytest.raises(ValueError, match="Unsupported segmentation_mode"):
+            comp.generate_multitemporal_composites(
+                aoi=MagicMock(),
+                periods=[
+                    PeriodConfig(label="historical", start_date=2015, end_date=2015, sensor="L8_SR"),
+                    PeriodConfig(label="baseline", start_date=2024, end_date=2024, sensor="L9_SR"),
+                ],
+                segmentation_mode="invalid",
+                verbose=False,
+            )
+
+    @patch("luma_ge.temporal_segmentation.ee")
+    def test_extract_break_mask_validates_years_and_unmasks_to_1(self, mock_ee):
+        lt_img = self._seg_chainable("lt_result")
+        mock_ee.Image.side_effect = lambda x: x
+        mock_ee.FeatureCollection = type("FakeFC", (), {})
+
+        out = LandTrendr_fit.extract_break_mask(
+            lt_result=lt_img,
+            year_past=2015,
+            year_future=2024,
+            years=list(range(2015, 2025)),
+            min_mag_threshold=0.10,
+        )
+        assert out is lt_img
+        lt_img.unmask.assert_called_with(1)
+        lt_img.rename.assert_called_with("has_break")
+
+        with pytest.raises(ValueError, match="strictly greater"):
+            LandTrendr_fit.extract_break_mask(lt_img, 2024, 2015, list(range(2015, 2025)))
+
+    @patch("luma_ge.multitemporal.terrain_calculator")
+    @patch("luma_ge.multitemporal.SpectralCalculator")
+    @patch("luma_ge.multitemporal.ensure_ee_initialized")
+    def test_compute_multitemporal_predictors_segment_mode_skips_dynamic_indices_and_sar(
+        self, mock_init, mock_sc_cls, mock_tc_cls, caplog
+    ):
+        import logging
+        from luma_ge.multitemporal import compute_multitemporal_predictors
+        from luma_ge.temporal_segmentation import SEGMENT_FEATURE_BANDS
+
+        elev_img = self._seg_chainable("elev")
+        mock_tc_cls.return_value.calculate_elevation.return_value = elev_img
+
+        seg_2015 = self._seg_chainable("seg_2015")
+        seg_2024 = self._seg_chainable("seg_2024")
+        composites_payload = {
+            "composites": {"historical": seg_2015, "baseline": seg_2024},
+            "optical_composites": {"historical": "opt_2015", "baseline": "opt_2024"},
+            "common_bands": list(SEGMENT_FEATURE_BANDS),
+            "period_order": ["historical", "baseline"],
+            "histogram_matched": False,
+            "is_segment_features": True,
+            "temporal_segmentation": {"segmentation_mode": "segment"},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            res = compute_multitemporal_predictors(
+                composites_by_period=composites_payload,
+                aoi=MagicMock(name="aoi"),
+                predictor_config={
+                    "individual_predictors": {
+                        "elevation": True,
+                        "spectral_indices": ["NDVI", "EVI"],
+                        "sentinel1": ["S1_VV"],
+                    }
+                },
+            )
+
+        assert res["terrain_bands"] == ["elevation"]
+        assert res["compatible_indices"] == []
+        assert res["sar_bands"] == []
+        assert set(res["skipped_indices"]) == {"NDVI", "EVI", "S1_VV"}
+        assert res["common_feature_bands"] == list(SEGMENT_FEATURE_BANDS) + ["elevation"]
+        assert "skipping dynamic snapshot spectral_indices" in caplog.text
+        assert "skipping per-period SAR bands" in caplog.text
+
+    @patch("luma_ge.data_acquisition.final_Image")
+    @patch("luma_ge.multitemporal.ensure_ee_initialized")
+    def test_multitemporal_analysis_forwards_segmentation_mode_and_break_mask(
+        self, mock_init, mock_fi_cls
+    ):
+        mock_fi = MagicMock()
+        mock_fi.get_landtrendr_composites.return_value = {
+            "composites": {"historical": "seg_2015", "baseline": "seg_2024"},
+            "optical_composites": {"historical": "opt_2015", "baseline": "opt_2024"},
+            "metadata": {"historical": {}, "baseline": {}},
+            "common_bands": ["NBR_start"],
+            "period_order": ["historical", "baseline"],
+            "histogram_matched": False,
+            "is_segment_features": True,
+            "temporal_segmentation": {
+                "method": "landtrendr_segment",
+                "segmentation_mode": "segment",
+                "years": list(range(2015, 2025)),
+                "target_year_by_period": {"historical": 2015, "baseline": 2024},
+                "lt_result": self._seg_chainable("lt_res"),
+            },
+        }
+        mock_fi_cls.return_value = mock_fi
+
+        mt = MultitemporalAnalysis(
+            aoi=MagicMock(),
+            periods=[
+                PeriodConfig(label="historical", start_date=2015, end_date=2015, sensor="L8_SR"),
+                PeriodConfig(label="baseline", start_date=2024, end_date=2024, sensor="L9_SR"),
+            ],
+            temporal_segmentation=True,
+            segmentation_mode="segment",
+        )
+        mt.acquire_imagery(verbose=False)
+        assert mock_fi.get_landtrendr_composites.call_args.kwargs["segmentation_mode"] == "segment"
+
+        with patch("luma_ge.temporal_segmentation.LandTrendr_fit.extract_break_mask") as mock_brk:
+            mock_brk.return_value = "break_mask_img"
+            bm = mt.get_landtrendr_break_mask("historical", "baseline", min_mag_threshold=0.12)
+            assert bm == "break_mask_img"
+            mock_brk.assert_called_once()
+            assert mock_brk.call_args.kwargs["year_past"] == 2015
+            assert mock_brk.call_args.kwargs["year_future"] == 2024
+            assert mock_brk.call_args.kwargs["min_mag_threshold"] == 0.12
+
+

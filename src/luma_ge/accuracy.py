@@ -15,7 +15,7 @@ import zipfile
 import tempfile
 import os
 import geopandas as gpd
-from luma_ge import ensure_ee_initialized
+from .ee_config import ensure_ee_initialized
 
 #configure logging for info
 logging.basicConfig(level=logging.INFO)

@@ -98,6 +98,9 @@ class ArrayImage:
     def neq(self, other):
         return self._binary_op(other, lambda a, b: (a != b).astype(np.float64))
 
+    def gt(self, other):
+        return self._binary_op(other, lambda a, b: (a > b).astype(np.float64))
+
     def where(self, cond, val):
         cond_arr = cond.bands[cond._names[0]].astype(bool)
         if isinstance(val, ArrayImage):
@@ -211,13 +214,13 @@ class TestCrossTabulation:
     def test_cross_tabulate_decodes_counts_and_masks_inconsistent(self, mock_init, mock_freq_hist):
         ca = consistency_analysis()
         past_map = MagicMock()
-        future_map = MagicMock()
+        current_map = MagicMock()
         code_img = MagicMock()
         past_cls = MagicMock()
-        future_cls = MagicMock()
+        current_cls = MagicMock()
 
         past_map.select.return_value.toInt.return_value = past_cls
-        future_map.select.return_value.toInt.return_value = future_cls
+        current_map.select.return_value.toInt.return_value = current_cls
         past_cls.multiply.return_value.add.return_value.rename.return_value = code_img
 
         # 1->1 consistent (400 px), 3->1 inconsistent (100 px), 2->2 consistent (50 px)
@@ -240,7 +243,7 @@ class TestCrossTabulation:
 
         res = ca.cross_tabulate(
             past_map=past_map,
-            future_map=future_map,
+            current_map=current_map,
             consistency_matrix=matrix,
             aoi=MagicMock(),
             scale=30,
@@ -290,11 +293,11 @@ class TestHMMViterbiAndRuleReclassify:
             "prob_Urban": [[55, 70, 50]],
             "classification": [[3, 3, 2]],
         })
-        future_map = ArrayImage({"classification": [[1, 3, 1]]})
+        current_map = ArrayImage({"classification": [[1, 3, 1]]})
 
         res_hmm = ca.correct_inconsistencies(
             past_map=past_soft,
-            future_map=future_map,
+            current_map=current_map,
             consistency_matrix=matrix,
             method="auto",
             anchor_reference=True,
@@ -308,7 +311,7 @@ class TestHMMViterbiAndRuleReclassify:
         # Manual rule override: force (3, 1) -> 2 instead of HMM's choice 1
         res_override = ca.correct_inconsistencies(
             past_map=past_soft,
-            future_map=future_map,
+            current_map=current_map,
             consistency_matrix=matrix,
             method="hmm",
             anchor_reference=True,
@@ -392,7 +395,7 @@ class TestHMMViterbiAndRuleReclassify:
         # Keep unmatched inconsistent pairs when unmatched_policy='keep'
         keep_res = ca.correct_inconsistencies(
             past_map=ArrayImage({"classification": [[3, 2]]}),
-            future_map=ArrayImage({"classification": [[1, 1]]}),
+            current_map=ArrayImage({"classification": [[1, 1]]}),
             consistency_matrix=matrix,
             method="reclassify",
             rules={(3, 1): 1},
@@ -402,3 +405,90 @@ class TestHMMViterbiAndRuleReclassify:
         )
         # (3,1)->1 fixed via explicit rule; (2,1) kept as 2 under 'keep' policy
         assert keep_res["corrected_map"].values.tolist() == [[1.0, 2.0]]
+
+    @patch("luma_ge.post_classification.ee.Reducer.frequencyHistogram")
+    @patch("luma_ge.post_classification.ensure_ee_initialized")
+    def test_hmm_reclassification_summary_decodes_original_corrected_and_current_classes(
+        self, mock_init, mock_hist_reducer
+    ):
+        ca = consistency_analysis()
+        scheme = pd.DataFrame({
+            "ID": [1, 4, 8],
+            "Land Cover Class": ["Hutan", "Kebun Campur", "Lahan Terbangun"],
+        })
+        # multiplier for class_ids [1, 4, 8] is 1000 -> code = orig*1_000_000 + corr*1_000 + curr
+        # 8 -> 4 (current=1): 8_004_001 (30 px); 8 -> 1 (current=1): 8_001_001 (10 px)
+        fake_reclass_img = MagicMock()
+        fake_reclass_img.select.return_value = fake_reclass_img
+        fake_reclass_img.toInt.return_value = fake_reclass_img
+        fake_reclass_img.neq.return_value = fake_reclass_img
+        fake_reclass_img.selfMask.return_value = fake_reclass_img
+        fake_reclass_img.multiply.return_value = fake_reclass_img
+        fake_reclass_img.add.return_value = fake_reclass_img
+        fake_reclass_img.updateMask.return_value = fake_reclass_img
+        fake_reclass_img.rename.return_value = fake_reclass_img
+        fake_reclass_img.reduceRegion.return_value.getInfo.return_value = {
+            "reclass_code": {"8004001": 30, "8001001": 10}
+        }
+
+        df = ca._summarize_reclassifications(
+            orig_img=fake_reclass_img,
+            corr_img=fake_reclass_img,
+            context_img=fake_reclass_img,
+            multiplier=1000,
+            geom=MagicMock(),
+            scale=30,
+            class_names=scheme,
+        )
+
+        assert list(df.columns) == [
+            "original_id", "original_name",
+            "corrected_id", "corrected_name",
+            "current_id", "current_name",
+            "pixel_count", "area_ha", "pct_of_corrected",
+            "mean_prob_rank", "top_prob_rank",
+        ]
+        assert len(df) == 2
+        assert df.iloc[0]["original_id"] == 8
+        assert df.iloc[0]["original_name"] == "Lahan Terbangun"
+        assert df.iloc[0]["corrected_id"] == 4
+        assert df.iloc[0]["corrected_name"] == "Kebun Campur"
+        assert df.iloc[0]["current_id"] == 1
+        assert df.iloc[0]["current_name"] == "Hutan"
+        assert df.iloc[0]["pixel_count"] == 30
+        assert df.iloc[0]["pct_of_corrected"] == 75.0
+        assert df.iloc[0]["mean_prob_rank"] is None
+        assert df.iloc[0]["top_prob_rank"] is None
+        assert df.iloc[1]["corrected_id"] == 1
+        assert df.iloc[1]["pct_of_corrected"] == 25.0
+
+    def test_decode_reclassification_histogram_option_b_prob_rank_aggregation(self):
+        ca = consistency_analysis()
+        scheme = pd.DataFrame({
+            "ID": [1, 4, 8],
+            "Land Cover Class": ["Hutan", "Kebun Campur", "Lahan Terbangun"],
+        })
+        # multiplier=1000, rank_stride=100 -> code = (orig*1_000_000 + corr*1_000 + curr)*100 + rank
+        # (8 -> 4 | curr=1): 30 px at rank 2, 10 px at rank 3 -> total=40, mean=2.25, top=2
+        # (8 -> 1 | curr=1): 10 px at rank 4 -> total=10, mean=4.0, top=4
+        hist = {
+            str(8004001 * 100 + 2): 30,
+            str(8004001 * 100 + 3): 10,
+            str(8001001 * 100 + 4): 10,
+        }
+        df = ca._decode_reclassification_histogram(
+            hist=hist,
+            multiplier=1000,
+            rank_stride=100,
+            scale=30,
+            class_names=scheme,
+        )
+        assert len(df) == 2
+        assert df.iloc[0]["corrected_id"] == 4
+        assert df.iloc[0]["pixel_count"] == 40
+        assert df.iloc[0]["pct_of_corrected"] == 80.0
+        assert df.iloc[0]["mean_prob_rank"] == 2.25
+        assert df.iloc[0]["top_prob_rank"] == 2
+        assert df.iloc[1]["corrected_id"] == 1
+        assert df.iloc[1]["mean_prob_rank"] == 4.0
+        assert df.iloc[1]["top_prob_rank"] == 4

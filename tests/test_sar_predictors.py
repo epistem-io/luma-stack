@@ -29,6 +29,10 @@ class TestGetSentinel1:
             sar.get_sentinel1(MagicMock(), 2022, 2022, orbit_pass="UP")
         with pytest.raises(ValueError):
             sar.get_sentinel1(MagicMock(), 2022, 2022, reducer="max")
+        with pytest.raises(ValueError):
+            sar.get_sentinel1(MagicMock(), 2022, 2022, target_scale=0)
+        with pytest.raises(ValueError):
+            sar.get_sentinel1(MagicMock(), 2022, 2022, target_scale=-30)
 
     def test_empty_collection_returns_none(self, sar):
         with patch.object(sar_module, "ee") as ee_mock:
@@ -70,6 +74,42 @@ class TestGetSentinel1:
                 renamed.addBands.assert_not_called()
                 sar.get_sentinel1(MagicMock(), 2022, 2022, include_ratio=True)
                 renamed.addBands.assert_called_once()
+
+    def test_target_scale_triggers_linear_power_resampling(self, sar):
+        with patch.object(sar_module, "ee") as ee_mock:
+            col = ee_mock.ImageCollection.return_value
+            chain = col.filterBounds.return_value.filterDate.return_value
+            for _ in range(3):
+                chain = chain.filter.return_value
+            chain.size.return_value.getInfo.return_value = 8
+
+            with patch.object(sar, "apply_speckle_filter") as sf, \
+                 patch.object(sar, "resample_sar_to_scale") as rs:
+                sf.return_value = MagicMock()
+                rs.return_value = MagicMock()
+                sar.get_sentinel1(MagicMock(), 2022, 2022, target_scale=30.0)
+                rs.assert_called_once()
+                assert rs.call_args.kwargs["target_scale"] == 30.0
+
+                rs.reset_mock()
+                # Native 10m scale should not trigger downsampling
+                sar.get_sentinel1(MagicMock(), 2022, 2022, target_scale=10.0)
+                rs.assert_not_called()
+
+    def test_resample_sar_to_scale_uses_reduce_resolution_and_reproject(self, sar):
+        with patch.object(sar_module, "ee") as ee_mock:
+            img = MagicMock()
+            native_proj = MagicMock()
+            power = MagicMock()
+            ee_mock.Image.return_value.pow.return_value = power
+            res = sar.resample_sar_to_scale(img, target_scale=30.0, native_projection=native_proj)
+            power.setDefaultProjection.assert_called_once_with(native_proj)
+            proj_power = power.setDefaultProjection.return_value
+            proj_power.reduceResolution.assert_called_once()
+            proj_power.reduceResolution.return_value.reproject.assert_called_once_with(
+                crs=native_proj.crs.return_value, scale=30.0
+            )
+            assert res is not None
 
 
 class TestSpeckleFilter:
@@ -196,6 +236,30 @@ class TestComputePredictorsStacking:
         assert "palsar" in result["predictors"]
         s1.select.assert_called_with(["S1_VV", "S1_VH", "S1_VV_VH"])
         palsar.select.assert_called_with(["PALSAR_HH", "PALSAR_HV", "PALSAR_HH_HV"])
+
+    def test_s1_auto_resamples_to_30m_for_landsat(self, pc):
+        s1 = MagicMock()
+        cfg = {
+            "sentinel1": True,
+            "sensor": "LANDSAT",
+            "start_date": "2025-01-01",
+            "end_date": "2025-12-31",
+        }
+        result, gs1, _ = self._run(pc, s1, None, cfg)
+        assert result["success"]
+        assert gs1.call_args.kwargs["target_scale"] == 30.0
+
+    def test_s1_keeps_native_scale_for_sentinel2(self, pc):
+        s1 = MagicMock()
+        cfg = {
+            "sentinel1": True,
+            "sensor": "SENTINEL",
+            "start_date": "2025-01-01",
+            "end_date": "2025-12-31",
+        }
+        result, gs1, _ = self._run(pc, s1, None, cfg)
+        assert result["success"]
+        assert gs1.call_args.kwargs["target_scale"] is None
 
     def test_palsar_unavailable_adds_warning_only(self, pc):
         cfg = {"palsar": True, "start_date": "2000-01-01", "end_date": "2000-12-31"}
