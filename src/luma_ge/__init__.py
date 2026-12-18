@@ -107,26 +107,23 @@ def auto_initialize():
         )
         return False
 
-from .comparison import (
-    lulc_comparison,
-    src_info,
-    read_map,
-    build_grid,
-    validate_and_align,
-    run_crosstab,
-    plot_gain_loss,
-    plot_change_map,
-    plot_class_map,
-    export_map_raster,
-    plot_top_changes,
-    compute_area_timeseries,
-    save_outputs,
-)
-
 __version__ = "0.1.0"
 __author__ = "Luma Developer Team"
 
 _LAZY_EXPORTS = {
+    'lulc_comparison': ('comparison', 'lulc_comparison'),
+    'src_info': ('comparison', 'src_info'),
+    'read_map': ('comparison', 'read_map'),
+    'build_grid': ('comparison', 'build_grid'),
+    'validate_and_align': ('comparison', 'validate_and_align'),
+    'run_crosstab': ('comparison', 'run_crosstab'),
+    'plot_gain_loss': ('comparison', 'plot_gain_loss'),
+    'plot_change_map': ('comparison', 'plot_change_map'),
+    'plot_class_map': ('comparison', 'plot_class_map'),
+    'export_map_raster': ('comparison', 'export_map_raster'),
+    'plot_top_changes': ('comparison', 'plot_top_changes'),
+    'compute_area_timeseries': ('comparison', 'compute_area_timeseries'),
+    'save_outputs': ('comparison', 'save_outputs'),
     'BRDF_Correction': ('imagery_correction', 'BRDF_Correction'),
     'Topographic_Correction': ('imagery_correction', 'Topographic_Correction'),
     'PIF_Normalization': ('imagery_correction', 'PIF_Normalization'),
@@ -140,8 +137,11 @@ _LAZY_EXPORTS = {
 
 
 def __getattr__(name):
+    import importlib
+
+    if name == "comparison":
+        return importlib.import_module(".comparison", __name__)
     if name in _LAZY_EXPORTS:
-        import importlib
         mod_name, attr_name = _LAZY_EXPORTS[name]
         module = importlib.import_module(f".{mod_name}", __name__)
         value = getattr(module, attr_name)
@@ -162,26 +162,5 @@ __all__ = [
     'setup_earth_engine',
     'reset_ee_initialization',
     'auto_initialize',
-    'lulc_comparison',
-    'src_info',
-    'read_map',
-    'build_grid',
-    'validate_and_align',
-    'run_crosstab',
-    'plot_gain_loss',
-    'plot_change_map',
-    'plot_class_map',
-    'export_map_raster',
-    'plot_top_changes',
-    'compute_area_timeseries',
-    'save_outputs',
-    'BRDF_Correction',
-    'Topographic_Correction',
-    'PIF_Normalization',
-    'PeriodConfig',
-    'MultitemporalAnalysis',
-    'compute_multitemporal_predictors',
-    'consistency_analysis',
-    'compute_log_loss_from_arrays',
-    'LandTrendr_fit',
+    *_LAZY_EXPORTS,
 ]

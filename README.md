@@ -91,7 +91,11 @@ pip install git+https://github.com/epistem-io/luma-stack.git
     pip install -e .
     ```
 
-    This will install `luma_ge` and all its dependencies as specified in `pyproject.toml`.
+    For the example notebooks, install JupyterLab and the notebook dependencies as well.
+
+    ``` bash
+    pip install -e ".[notebook]"
+    ```
 
 3.  Usage:
 
@@ -220,7 +224,6 @@ Mullissa, A.; Vollrath, A.; Odongo-Braun, C.; Slagter, B.; Balling, J.; Gou, Y.;
 - [ASI](https://github.com/awesome-spectral-indices/spyndex) (Awesome Spectral Index)
 Montero, D., Aybar, C., Mahecha, M.D. et al. A standardized catalogue of spectral indices to advance the use of remote sensing in Earth system research. Sci Data 10, 197 (2023). https://doi.org/10.1038/s41597-023-02096-0
 - [Geemap](https://github.com/gee-community/geemap) A Python package for interactive geospatial analysis and visualization with Google Earth Engine
-- [Leafmap](https://github.com/opengeos/leafmap) A Python package for interactive mapping and geospatial analysis with minimal coding in a Jupyter environment. 
 - [LT-GEE](https://emapr.github.io/LT-GEE/introduction.html) Implementation of LandTrendr temporal segmentation in Google Earth Engine
 Kennedy, R. E., Yang, Z., Gorelick, N., Braaten, J., Cavalcante, L., Cohen, W. B., & Healey, S. (2018). Implementation of the LandTrendr Algorithm on Google Earth Engine. Remote Sensing, 10(5), 691. https://doi.org/10.3390/rs10050691
 

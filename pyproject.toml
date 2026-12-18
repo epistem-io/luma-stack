@@ -2,34 +2,37 @@
 name = "luma_ge"
 version = "0.1.0"
 description = "A Python package that serves as the geospatial engine for the Epistem Land Use Mapping for All (Luma) platform."
-dependencies = [
-    "pandas",
-    "geopandas",
-    "earthengine-api",
-    "leafmap",
-    "geemap",
-    "numpy",
-    "matplotlib",
-    "seaborn",
-    "scipy",
-    "pillow",
-    "ipykernel",
-    "scikit-learn",
-    "shapely",
-    "pyshp",
-    "fiona",
-    "rtree",
-    "tqdm",
-    "spyndex>=0.9.0",
-    "eemont>=0.3.0",
-    "rasterio",
-    "openpyxl",
-    "plotly",
-]
 requires-python = ">=3.9"
+dependencies = [
+    "earthengine-api",
+    "geemap",
+    "geopandas",
+    "matplotlib>=3.5",
+    "numpy",
+    "openpyxl",
+    "pandas",
+    "plotly",
+    "rasterio",
+    "scikit-learn",
+    "scipy",
+    "shapely>=1.8",
+    "spyndex>=0.9.0",
+    "tqdm",
+]
 
 [project.optional-dependencies]
+notebook = [
+    "ipykernel",
+    "ipython",
+    "jupyterlab",
+    "seaborn",
+]
 dev = [
+    "nbformat",
     "pytest>=7.0",
     "pytest-mock>=3.0",
 ]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
