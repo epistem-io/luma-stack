@@ -31,6 +31,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from .ee_config import ensure_ee_initialized
 from .classification_scheme import LULC_Scheme_Manager
+from .trajectory import build_trajectory
 from .input_utils import shapefile_validator
 
 logger = logging.getLogger(__name__)
@@ -194,6 +195,25 @@ def read_map(
     return ids
 
 
+def _normalize_lookup(lookup: pd.DataFrame) -> pd.DataFrame:
+    """Validate class identity and provide the sorted IDs required by searchsorted."""
+    if not {"id", "name"}.issubset(lookup.columns) or lookup.empty:
+        raise ValueError("Lookup requires id and name columns and at least one class")
+    lk = lookup.copy()
+    ids = pd.to_numeric(lk["id"], errors="coerce")
+    if ids.isna().any() or (ids % 1 != 0).any() or pd.api.types.is_bool_dtype(ids):
+        raise ValueError("Lookup IDs must be integers")
+    lk["id"] = ids.astype("int64")
+    lk["name"] = lk["name"].astype("string").str.strip()
+    if lk["name"].fillna("").eq("").any():
+        raise ValueError("Lookup class names cannot be blank")
+    for column, label in (("id", "IDs"), ("name", "names")):
+        duplicates = lk.loc[lk[column].duplicated(), column]
+        if not duplicates.empty:
+            raise ValueError(f"Duplicate {label} in lookup: {duplicates.tolist()}")
+    return lk.sort_values("id").reset_index(drop=True)
+
+
 def load_lookup_table(path: str) -> pd.DataFrame:
     """
     Load and validate a classification lookup CSV using LULC_Scheme_Manager.
@@ -206,7 +226,9 @@ def load_lookup_table(path: str) -> pd.DataFrame:
     if not id_col or not name_col:
         raise ValueError(f"Lookup table needs recognizable ID and Name columns. Found: {list(df_raw.columns)}")
     
-    ok, msg = manager.process_csv_upload(df_raw, id_col, name_col, color_col)
+    # Validate before the scheme manager can truncate fractional IDs.
+    df_raw = _normalize_lookup(df_raw.rename(columns={id_col: "id", name_col: "name"}))
+    ok, msg = manager.process_csv_upload(df_raw, "id", "name", color_col)
     if not ok:
         raise ValueError(f"Failed to process classification scheme from {path}: {msg}")
         
@@ -214,13 +236,7 @@ def load_lookup_table(path: str) -> pd.DataFrame:
     lk = manager.get_dataframe().rename(
         columns={"ID": "id", "Land Cover Class": "name", "Color Palette": "color"}
     )
-    lk["id"] = lk["id"].astype(int)
-    lk["name"] = lk["name"].astype(str).str.strip()
-    if lk["id"].duplicated().any():
-        raise ValueError(f"Duplicate IDs in lookup: {lk.loc[lk['id'].duplicated(), 'id'].tolist()}")
-    if lk["name"].duplicated().any():
-        raise ValueError(f"Duplicate names in lookup: {lk.loc[lk['name'].duplicated(), 'name'].tolist()}")
-    return lk.sort_values("id").reset_index(drop=True)
+    return lk
 
 
 def load_aoi_geometry(src: Union[str, gpd.GeoDataFrame]) -> gpd.GeoDataFrame:
@@ -454,6 +470,7 @@ def run_crosstab(
     else:
         y1, y2 = t1_year, t2_year
 
+    lookup = _normalize_lookup(lookup)
     ids = lookup["id"].to_numpy()
     names = lookup["name"].to_numpy()
     n = len(ids)
@@ -679,6 +696,21 @@ def _write_categorical_raster(
     nodata: int = 0,
 ) -> Tuple[str, str]:
     """Write a uint8 categorical GeoTIFF (LZW) and matching legend CSV."""
+    if isinstance(nodata, (bool, np.bool_)) or not isinstance(nodata, (int, np.integer)) or not 0 <= nodata <= 255:
+        raise ValueError("nodata must be an integer in the uint8 range")
+    if len(labels) != len(colors) or not 2 <= len(labels) <= 256:
+        raise ValueError("labels and colors must have matching lengths between 2 and 256")
+    if 1 <= nodata < len(labels):
+        raise ValueError("nodata conflicts with a legend code")
+    cat = np.asarray(cat)
+    if cat.shape != (grid["height"], grid["width"]):
+        raise ValueError("cat shape must match the grid")
+    if cat.dtype.kind not in "iuf" or not np.all(np.isfinite(cat)):
+        raise ValueError("cat must contain finite integer category codes")
+    if np.any(cat < 0) or np.any(cat >= len(labels)) or np.any(cat != np.floor(cat)):
+        raise ValueError("cat contains invalid category codes")
+    output = cat.astype(np.uint8, copy=True)
+    output[cat == 0] = nodata
     os.makedirs(os.path.dirname(os.path.abspath(tif_path)), exist_ok=True)
     with rasterio.open(
         tif_path,
@@ -693,7 +725,7 @@ def _write_categorical_raster(
         nodata=nodata,
         compress="lzw",
     ) as dst:
-        dst.write(cat.astype(np.uint8, copy=False), 1)
+        dst.write(output, 1)
 
     pd.DataFrame({
         "code": range(1, len(labels)),
@@ -810,6 +842,7 @@ def plot_top_changes(
 
 def compute_area_timeseries(aligned: Dict[str, Any], lookup: pd.DataFrame) -> pd.DataFrame:
     """Compute per-class area (ha) and share (%) across all aligned years."""
+    lookup = _normalize_lookup(lookup)
     ids = lookup["id"].to_numpy()
     names = lookup["name"].to_numpy()
     df = pd.DataFrame({"id": ids, "class": names})
@@ -930,7 +963,7 @@ class lulc_comparison:
     def load_inputs(self) -> Dict[str, Any]:
         """Load classification scheme, dissolved AOI, and source metadata for each year."""
         if isinstance(self.lookup_csv, pd.DataFrame):
-            self.lookup = self.lookup_csv
+            self.lookup = _normalize_lookup(self.lookup_csv)
         else:
             self.lookup = load_lookup_table(self.lookup_csv)
 
@@ -1002,6 +1035,41 @@ class lulc_comparison:
             "area_timeseries": compute_area_timeseries(self.aligned, self.lookup),
         }
         return self.tables
+
+    def compute_trajectories(
+        self, transition_groups: Optional[Dict[str, Any]] = None,
+        y1: Optional[int] = None, y2: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Group aligned transitions for one period pair, skipping absent mappings."""
+        if not transition_groups:
+            return None
+        y1, y2 = self._pair_or_default(y1, y2)
+        if y1 not in self.years or y2 not in self.years or y1 >= y2:
+            raise ValueError("Select two available years in chronological order")
+        if self.aligned is None:
+            self.align()
+        pair = self._get_pair_aligned(y1, y2)
+        result = build_trajectory(pair, self.lookup, transition_groups)
+        if result is not None:
+            result.update(grid=pair["grid"], y1=y1, y2=y2)
+        return result
+
+    def export_trajectory(
+        self, result: Optional[Dict[str, Any]], out_dir: Optional[str] = None,
+        nodata: int = 0,
+    ) -> Optional[Tuple[str, str, str]]:
+        """Write the trajectory GeoTIFF, legend and source-to-destination rules."""
+        if result is None:
+            return None
+        folder = self._resolve_raster_out_dir(out_dir, "trajectory_map")
+        name = f"trajectory_map_{result['y1']}_{result['y2']}"
+        tif, legend = export_map_raster(
+            folder, name, mode="custom", grid=result["grid"], cat=result["cat"],
+            labels=result["labels"], colors=result["colors"], nodata=nodata,
+        )
+        mapping = os.path.join(folder, f"{name}_mapping.csv")
+        result["mapping"].to_csv(mapping, index=False)
+        return tif, legend, mapping
 
     def _pair_or_default(self, y1: Optional[int], y2: Optional[int]) -> Tuple[int, int]:
         if y1 is None and y2 is None:
