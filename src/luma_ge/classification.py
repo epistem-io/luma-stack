@@ -1086,6 +1086,7 @@ class Generate_LULC:
             occupied = ee.Image.constant(0).byte().paint(sites, 1)
             mask = mask.And(occupied.eq(0))
         if radius_m > 0:
+            # ponytail: EE distance() snaps points to the raster grid (~1-pixel tolerance); add client-side Haversine filter on candidates if sub-pixel buffers are ever needed.
             # Outside the search radius EE masks the distance, so those sites are eligible.
             nearby = sites.distance(searchRadius=radius_m, maxError=0.1).lt(radius_m).unmask(0)
             mask = mask.And(nearby.Not())
@@ -1160,6 +1161,8 @@ class Generate_LULC:
             Labelled point collections on the sampling grid.
         min_distance_training_m, min_distance_validation_m : float, default=0
             Independent exclusion radii in metres, applied before drawing candidates.
+            Evaluated on the raster grid via Earth Engine ``distance()``, so boundary
+            distances carry up to ~1 pixel of grid-snapping tolerance.
         exclude_labelled_pixels : bool, default=True
             Exclude cells occupied by supplied points even at zero radius.
         ranking_band : str, optional
