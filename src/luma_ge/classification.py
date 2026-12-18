@@ -7,6 +7,7 @@ Provides:
 """
 import logging
 import math
+import random
 import re
 import pandas as pd
 import numpy as np
@@ -110,7 +111,8 @@ def select_spaced_candidates(
     candidates: Sequence[Dict[str, Any]],
     n_samples: int = 50, #maximum samples that will be generated, all class. 
     min_distance_m: float = 500.0,
-    strategy: str = 'stratified_uncertainty', #picks the highest-confusion spaced points within each class.
+    strategy: str = 'stratified_uncertainty',
+    seed: int = 0,
 ) -> List[Dict[str, Any]]:
     """
     Greedily select spatially separated, high-confusion candidate sample sites.
@@ -121,7 +123,9 @@ def select_spaced_candidates(
         Each dict must contain ``'lon'``, ``'lat'``, ``'confusion_score'``,
         and ``'predicted_class'`` (optional fields like ``'runner_up_class'``
         are preserved).
-    n_samples : int, default=30
+    seed : int, default=0
+        Reproduces the class rotation and tie breaks for the same pool.
+    n_samples : int, default=50
         Maximum number of candidate sites to return.
     min_distance_m : float, default=500.0
         Minimum great-circle distance in meters between any two selected sites
@@ -172,8 +176,11 @@ def select_spaced_candidates(
     if not valid:
         return []
 
-    def _sort_key(rec: Dict[str, Any]) -> Tuple[float, float, float, int]:
-        return (-rec['confusion_score'], rec['lat'], rec['lon'], rec['predicted_class'])
+    # Canonicalise the pool before shuffling so EE response order cannot break ties.
+    rng = random.Random(seed)
+    valid.sort(key=lambda rec: (rec['lat'], rec['lon'], rec['predicted_class'], rec['confusion_score']))
+    rng.shuffle(valid)
+    valid.sort(key=lambda rec: -rec['confusion_score'])
 
     selected: List[Dict[str, Any]] = []
     selected_lons: List[float] = []
@@ -198,21 +205,19 @@ def select_spaced_candidates(
         selected_lats.append(rec['lat'])
 
     if strategy == 'top_uncertainty': #purely highest confusion (ignores class balance).
-        for rec in sorted(valid, key=_sort_key):
+        for rec in valid:
             if _is_far_enough(rec):
                 _accept(rec)
                 if len(selected) >= n_samples:
                     break
         return selected
 
-    # strategy == 'stratified_uncertainty': round-robin across sorted predicted classes
+    # strategy == 'stratified_uncertainty': round-robin across a seeded permutation of predicted classes
     by_class: Dict[int, List[Dict[str, Any]]] = {}
     for rec in valid:
         by_class.setdefault(rec['predicted_class'], []).append(rec)
-    for cid in by_class:
-        by_class[cid].sort(key=_sort_key)
-
-    ordered_classes = sorted(by_class.keys())
+    ordered_classes = sorted(by_class)
+    rng.shuffle(ordered_classes)
     pointers = {cid: 0 for cid in ordered_classes}
 
     while len(selected) < n_samples:
@@ -284,11 +289,12 @@ class FeatureExtraction:
         return training_pixels, testing_pixels
     ############################## 2. Strafied Random Split ###########################
     # Conduct stratified train and test split, ideal for proportional split of the data
-    def stratified_split (self, roi, image, class_prop, pixel_size= 30, train_ratio = 0.7, seed=0, tile_scale=16):
+    def stratified_split (self, roi, image, class_prop, pixel_size= 30, train_ratio = 0.7, seed=0, tile_scale=16, keep_geometries=False):
         """
         Used stratified random split to partitioned the original sample data into training and testing data used for model development
         Args:
             Split the region of interest using a stratified random approach, which use class label as basis for splitting
+            keep_geometries: retain sampled pixel centres for candidate exclusions.
             roi: ee.FeatureCollection (original region of interest)
             class_prop: Class property (column) contain unique class ID
             tran_ratio: ratio for train-test split (usually 70% for training and 50% for testing)
@@ -319,11 +325,13 @@ class FeatureExtraction:
                             collection=train_fc,
                             properties = [class_prop],
                             scale = pixel_size,
+                            geometries=keep_geometries,
                             tileScale = tile_scale)
         test_pix = image.sampleRegions(
                             collection = test_fc,
                             properties = [class_prop],
                             scale = pixel_size,
+                            geometries=keep_geometries,
                             tileScale = tile_scale
         )
   
@@ -592,7 +600,8 @@ class Generate_LULC:
                                 smoothing_radius: int = 1,
                                 smoothing_sigma: float = 1.0,
                                 include_uncertainty: bool = False, #uncertainty / model confusion entry point
-                                include_entropy: bool = False): #shannon entropy confusion map
+                                include_entropy: bool = False,
+                                include_ranking: bool = False):
         """
         Perform soft (probabilistic) multi-class land cover classification.
 
@@ -625,6 +634,8 @@ class Generate_LULC:
             When True (requires ``mode='multiprobability'``), appends margin-based
             ``'confusion'`` (``1 - (P1 - P2)`` scaled ``0..probability_scale``,
             higher = more confused) and ``'runner_up'`` (2nd-most-likely class ID).
+        include_ranking : bool, default=False
+            Add unrounded confusion_rank for candidate ranking.
         include_entropy : bool, default=False
             When True (requires ``mode='multiprobability'``), appends normalized
             Shannon entropy ``'entropy'`` (scaled ``0..probability_scale``).
@@ -643,6 +654,8 @@ class Generate_LULC:
         self._check_scale(probability_scale)
         if mode not in ('ovr', 'multiprobability'):
             raise ValueError(f"mode must be 'ovr' or 'multiprobability', got '{mode}'")
+        if include_ranking and not include_uncertainty:
+            raise ValueError("include_ranking requires include_uncertainty=True")
         if mode == 'ovr' and (include_uncertainty or include_entropy):
             raise ValueError(
                 "include_uncertainty and include_entropy require mode='multiprobability'."
@@ -686,6 +699,7 @@ class Generate_LULC:
                 smoothing_sigma=smoothing_sigma,
                 include_uncertainty=include_uncertainty,
                 include_entropy=include_entropy,
+                include_ranking=include_ranking,
             )
             #return the trained model for model transfer process
             if return_model:
@@ -700,6 +714,8 @@ class Generate_LULC:
                     uncertainty_bands: List[str] = []
                     if include_uncertainty:
                         uncertainty_bands.extend(['confusion', 'runner_up'])
+                    if include_ranking:
+                        uncertainty_bands.append('confusion_rank')
                     if include_entropy:
                         uncertainty_bands.append('entropy')
                     model_info['uncertainty_bands'] = uncertainty_bands
@@ -840,6 +856,7 @@ class Generate_LULC:
         class_ids: Sequence[int],
         probability_scale: int = 100,
         include_entropy: bool = False,
+        include_ranking: bool = False,
     ) -> ee.Image:
         """
         Derive spatial uncertainty layers from a multi-class probability stack.
@@ -865,6 +882,8 @@ class Generate_LULC:
             Ordered class IDs matching the band order of ``prob_stack``.
         probability_scale : int, default=100
             Integer scale for ``'confusion'`` and ``'entropy'``.
+        include_ranking : bool, default=False
+            Add unrounded confusion_rank for candidate ranking.
         include_entropy : bool, default=False
             If True, also compute and include the ``'entropy'`` band.
 
@@ -894,6 +913,8 @@ class Generate_LULC:
                 .rename('runner_up')
             )
             layers: List[ee.Image] = [confusion, runner_up]
+            if include_ranking:
+                layers.append(confusion.toDouble().rename('confusion_rank'))
             if include_entropy:
                 layers.append(
                     self._compute_entropy_band(
@@ -929,6 +950,8 @@ class Generate_LULC:
         confusion = self._encode_scores(inverse_margin, probability_scale).rename('confusion')
 
         layers = [confusion, runner_up]
+        if include_ranking:
+            layers.append(inverse_margin.multiply(probability_scale).rename('confusion_rank'))
         if include_entropy:
             layers.append(
                 self._compute_entropy_band(
@@ -953,6 +976,7 @@ class Generate_LULC:
         confusion_band: str = 'confusion',
         max_pixels: float = 1e9,
         tile_scale: int = 4,
+        analysis_projection: Optional[ee.Projection] = None,
     ) -> List[Dict[str, Any]]:
         """
         Compute wall-to-wall per-class mean confusion across an Area of Interest.
@@ -970,6 +994,8 @@ class Generate_LULC:
             Image containing the ``confusion_band`` (e.g. ``'confusion'`` in ``0..100``).
         aoi : ee.Geometry or ee.FeatureCollection
             Area of Interest over which to aggregate per-class confusion.
+        analysis_projection : ee.Projection, optional
+            Full grid. Overrides scale and uses pixel-centre reductions without coarsening.
         scale : int, default=30
             Spatial resolution in meters for ``reduceRegion``.
         class_names : dict, pandas.DataFrame, or list of dict, optional
@@ -993,6 +1019,8 @@ class Generate_LULC:
             raise ValueError("classification_img must be an ee.Image")
         if not isinstance(confusion_img, ee.Image):
             raise ValueError("confusion_img must be an ee.Image")
+        if analysis_projection is not None and not isinstance(analysis_projection, ee.Projection):
+            raise ValueError("analysis_projection must be an ee.Projection")
         if scale <= 0:
             raise ValueError(f"scale must be positive, got {scale}.")
 
@@ -1002,18 +1030,22 @@ class Generate_LULC:
         cls_band = classification_img.select(classification_band).toInt().rename('class_id')
         combined = conf_band.addBands(cls_band)
 
+        # Use the same pixel-centre rule as grid sampling, including at AOI edges.
+        mean = ee.Reducer.mean()
+        if analysis_projection is not None:
+            mean = mean.unweighted()
         grouped_reducer = (
-            ee.Reducer.mean()
-            .combine(reducer2=ee.Reducer.count(), sharedInputs=True)
+            mean.combine(reducer2=ee.Reducer.count(), sharedInputs=True)
             .group(groupField=1, groupName='class_id')
         )
 
+        grid = {"scale": scale} if analysis_projection is None else {"crs": analysis_projection}
         raw_result = combined.reduceRegion(
             reducer=grouped_reducer,
             geometry=region,
-            scale=scale,
+            **grid,
             maxPixels=max_pixels,
-            bestEffort=True,
+            bestEffort=analysis_projection is None,
             tileScale=tile_scale,
         ).getInfo() or {}
 
@@ -1039,6 +1071,26 @@ class Generate_LULC:
 
         summary.sort(key=lambda row: (-row['mean_confusion'], row['class_id']))
         return summary
+    @staticmethod
+    def _exclude_sites(mask, sites, radius_m, exclude_labelled_pixels):
+        # Geometry-free training samples must not silently bypass exclusions.
+        points = sites.filter(ee.Filter.notNull(['.geo'])).map(
+            lambda f: f.set('_point', ee.String(f.geometry().type()).compareTo('Point'))
+        ).filter(ee.Filter.eq('_point', 0))
+        count, point_count = ee.List([sites.size(), points.size()]).getInfo()
+        if count != point_count:
+            raise ValueError("Reference sites need point geometries. Use keep_geometries=True.")
+        if not count:
+            return mask
+        if exclude_labelled_pixels:
+            occupied = ee.Image.constant(0).byte().paint(sites, 1)
+            mask = mask.And(occupied.eq(0))
+        if radius_m > 0:
+            # Outside the search radius EE masks the distance, so those sites are eligible.
+            nearby = sites.distance(searchRadius=radius_m, maxError=0.1).lt(radius_m).unmask(0)
+            mask = mask.And(nearby.Not())
+        return mask
+
     #generate suggested sample sites
     def suggest_sample_sites(
         self,
@@ -1063,6 +1115,13 @@ class Generate_LULC:
         tile_scale: int = 4,
         max_pixels: float = 1e9,
         return_ee: bool = False,
+        ranking_band: Optional[str] = None,
+        existing_training_sites: Optional[ee.FeatureCollection] = None,
+        validation_sites: Optional[ee.FeatureCollection] = None,
+        min_distance_training_m: float = 0,
+        min_distance_validation_m: float = 0,
+        exclude_labelled_pixels: bool = True,
+        analysis_projection: Optional[ee.Projection] = None,
     ) -> Any:
         """
         Suggest spatially distributed, high-confusion candidate sites for active learning.
@@ -1082,6 +1141,8 @@ class Generate_LULC:
             image as ``uncertainty_img``).
         aoi : ee.Geometry or ee.FeatureCollection
             Area of Interest from which candidate sites are sampled.
+        analysis_projection : ee.Projection, optional
+            Full grid. Overrides scale and uses pixel-centre reductions without coarsening.
         scale : int, default=30
             Sampling resolution in meters.
         n_samples : int, default=30
@@ -1095,6 +1156,14 @@ class Generate_LULC:
             Optional image containing ``runner_up_band`` (e.g. ``'runner_up'``).
             When provided, each site includes ``runner_up_class`` and
             ``runner_up_class_name``.
+        existing_training_sites, validation_sites : ee.FeatureCollection, optional
+            Labelled point collections on the sampling grid.
+        min_distance_training_m, min_distance_validation_m : float, default=0
+            Independent exclusion radii in metres, applied before drawing candidates.
+        exclude_labelled_pixels : bool, default=True
+            Exclude cells occupied by supplied points even at zero radius.
+        ranking_band : str, optional
+            Unrounded scores for ranking only. Eligibility uses uncertainty_band.
         uncertainty_band : str, default='confusion'
             Band name holding uncertainty/confusion values.
         classification_band : str, default='classification'
@@ -1133,6 +1202,8 @@ class Generate_LULC:
             ``['priority_rank', 'predicted_class', 'predicted_class_name',
             'runner_up_class', 'runner_up_class_name', 'confusion_score', 'geometry']``.
             Returns an empty GeoDataFrame with the same schema when no pixels match.
+            An explicit grid is recorded in gdf.attrs["analysis_grid"].
+            See gdf.attrs["sampling_report"] for shortfalls and missing target classes.
         """
         import geopandas as gpd
         from shapely.geometry import Point
@@ -1143,6 +1214,8 @@ class Generate_LULC:
             raise ValueError("classification_img must be an ee.Image")
         if runner_up_img is not None and not isinstance(runner_up_img, ee.Image):
             raise ValueError("runner_up_img must be an ee.Image or None")
+        if analysis_projection is not None and not isinstance(analysis_projection, ee.Projection):
+            raise ValueError("analysis_projection must be an ee.Projection")
         if scale <= 0:
             raise ValueError(f"scale must be positive, got {scale}.")
         if n_samples <= 0:
@@ -1160,9 +1233,28 @@ class Generate_LULC:
         if max_candidates <= 0:
             raise ValueError(f"max_candidates must be positive, got {max_candidates}.")
 
+        reduction_grid = {"scale": scale}
+        sampling_grid = {"scale": scale}
+        if analysis_projection is not None:
+            reduction_grid = {"crs": analysis_projection}
+            sampling_grid = {"projection": analysis_projection}
+            if min_distance_m is None:
+                scale = analysis_projection.nominalScale().getInfo()
         min_dist = float(max(scale * 10, 300)) if min_distance_m is None else float(min_distance_m)
         if min_dist < 0:
             raise ValueError(f"min_distance_m must be non-negative, got {min_dist}.")
+
+        exclusions = [
+            ("existing_training_sites", existing_training_sites, min_distance_training_m),
+            ("validation_sites", validation_sites, min_distance_validation_m),
+        ]
+        for name, sites, radius in exclusions:
+            if not math.isfinite(radius) or radius < 0:
+                raise ValueError(f"Exclusion distance for {name} must be finite and non-negative")
+            if sites is None and radius:
+                raise ValueError(f"Supply {name} for a positive exclusion distance")
+            if sites is not None and not isinstance(sites, ee.FeatureCollection):
+                raise ValueError(f"{name} must be an ee.FeatureCollection")
 
         output_cols = [
             'priority_rank',
@@ -1173,8 +1265,23 @@ class Generate_LULC:
             'confusion_score',
         ]
 
+        def _report(frame):
+            missing = sorted(set(target_ids or []) - set(frame["predicted_class"]))
+            shortfall = n_samples - len(frame)
+            frame.attrs["sampling_report"] = {
+                "requested": n_samples, "selected": len(frame),
+                "shortfall": shortfall, "missing_target_classes": missing,
+            }
+            if analysis_projection is not None:
+                frame.attrs["analysis_grid"] = analysis_projection.getInfo()
+            if shortfall or missing:
+                logger.warning("Selected %s of %s sites. Missing requested classes %s. "
+                               "Constraints retained.", len(frame), n_samples, missing)
+            return frame
+
         def _empty_result():
             empty_gdf = gpd.GeoDataFrame(columns=output_cols, geometry=[], crs='EPSG:4326')
+            _report(empty_gdf)
             if return_ee:
                 return empty_gdf, ee.FeatureCollection([])
             return empty_gdf
@@ -1189,7 +1296,9 @@ class Generate_LULC:
 
         conf_band = uncertainty_img.select(uncertainty_band).toFloat().rename('confusion_score')
         cls_band = classification_img.select(classification_band).toInt().rename('predicted_class')
-        stack = conf_band.addBands(cls_band)
+        rank_scores = (uncertainty_img.select(ranking_band).rename('confusion_score')
+                       if ranking_band else conf_band)
+        stack = rank_scores.addBands(cls_band)
         if runner_up_img is not None:
             ru_band = runner_up_img.select(runner_up_band).toInt().rename('runner_up_class')
             stack = stack.addBands(ru_band)
@@ -1198,12 +1307,15 @@ class Generate_LULC:
             high_conf_mask = conf_band.gte(float(confusion_threshold))
         elif uncertainty_quantile > 0.0:
             pct = float(uncertainty_quantile) * 100.0
+            percentile = ee.Reducer.percentile([pct])
+            if analysis_projection is not None:
+                percentile = percentile.unweighted()
             pct_stats = conf_band.reduceRegion(
-                reducer=ee.Reducer.percentile([pct]),
+                reducer=percentile,
                 geometry=region,
-                scale=scale,
+                **reduction_grid,
                 maxPixels=max_pixels,
-                bestEffort=True,
+                bestEffort=analysis_projection is None,
                 tileScale=tile_scale,
             )
             raw_val = ee.Algorithms.If(pct_stats.values().size().gt(0), pct_stats.values().get(0), None)
@@ -1218,6 +1330,10 @@ class Generate_LULC:
                 class_mask = class_mask.Or(cls_band.eq(cid))
             high_conf_mask = high_conf_mask.And(class_mask)
 
+        for _, sites, radius in exclusions:
+            if sites is not None and (exclude_labelled_pixels or radius):
+                high_conf_mask = self._exclude_sites(high_conf_mask, sites, radius, exclude_labelled_pixels)
+
         masked_stack = stack.updateMask(high_conf_mask)
         pool_size = min(max(int(n_samples) * int(oversample_factor), int(n_samples)), int(max_candidates))
 
@@ -1228,7 +1344,7 @@ class Generate_LULC:
                 numPoints=per_class_pool,
                 classBand='predicted_class',
                 region=region,
-                scale=scale,
+                **sampling_grid,
                 seed=seed,
                 dropNulls=True,
                 geometries=True,
@@ -1237,7 +1353,7 @@ class Generate_LULC:
         else:
             sampled_fc = masked_stack.sample(
                 region=region,
-                scale=scale,
+                **sampling_grid,
                 numPixels=pool_size,
                 seed=seed,
                 dropNulls=True,
@@ -1267,7 +1383,7 @@ class Generate_LULC:
                 'lat': float(coords[1]),
                 'predicted_class': int(round(float(props['predicted_class']))),
                 'runner_up_class': int(round(float(raw_ru))) if raw_ru is not None else None,
-                'confusion_score': round(float(props['confusion_score']), 2),
+                'confusion_score': float(props['confusion_score']),
             })
 
         selected = select_spaced_candidates(
@@ -1275,6 +1391,7 @@ class Generate_LULC:
             n_samples=n_samples,
             min_distance_m=min_dist,
             strategy=strategy,
+            seed=seed,
         )
         if not selected:
             return _empty_result()
@@ -1295,7 +1412,7 @@ class Generate_LULC:
                 'runner_up_class_name': (
                     name_map.get(int(ru_id), f'Class {int(ru_id)}') if ru_id is not None else None
                 ),
-                'confusion_score': float(rec['confusion_score']),
+                'confusion_score': round(float(rec['confusion_score']), 2),
             }
             records.append(row)
             geometries.append(Point(rec['lon'], rec['lat']))
@@ -1303,6 +1420,7 @@ class Generate_LULC:
                 ee_features.append(ee.Feature(ee.Geometry.Point([rec['lon'], rec['lat']]), row))
 
         gdf = gpd.GeoDataFrame(records, geometry=geometries, crs='EPSG:4326')
+        _report(gdf)
         if return_ee:
             return gdf, ee.FeatureCollection(ee_features)
         return gdf
@@ -1321,6 +1439,7 @@ class Generate_LULC:
         smoothing_sigma: float = 1.0,
         include_uncertainty: bool = False,
         include_entropy: bool = False,
+        include_ranking: bool = False,
     ) -> ee.Image:
         """
         Apply a previously trained ``ee.Classifier`` (hard or MULTIPROBABILITY)
@@ -1333,6 +1452,8 @@ class Generate_LULC:
             raise ValueError("image must be an ee.Image")
         if mode not in ('hard', 'soft', 'multiprobability'):
             raise ValueError(f"mode must be 'hard', 'soft', or 'multiprobability', got '{mode}'")
+        if include_ranking and not include_uncertainty:
+            raise ValueError("include_ranking requires include_uncertainty=True")
         #if hard classification is used, use img classify
         if mode == 'hard':
             if include_uncertainty or include_entropy:
@@ -1375,7 +1496,7 @@ class Generate_LULC:
 
         if include_uncertainty:
             extra_bands.append(self.compute_uncertainty_layers(
-                scores, sorted_ids, probability_scale, include_entropy,
+                scores, sorted_ids, probability_scale, include_entropy, include_ranking,
             ))
         elif include_entropy:
             normalised = self._normalise_scores(scores.toDouble())

@@ -82,12 +82,32 @@ class TestSelectSpacedCandidates:
         )
         assert len(selected) == 6
         counts = pd.Series([s["predicted_class"] for s in selected]).value_counts().to_dict()
-        # Round 1 picks 1, 2, 3; Round 2 picks 1, (2 exhausted), 3; Round 3 picks 1 -> {1: 3, 2: 1, 3: 2}
         assert counts == {1: 3, 2: 1, 3: 2}
-        assert selected[0]["confusion_score"] == 99.0
-        assert selected[1]["predicted_class"] == 2
-        assert selected[2]["predicted_class"] == 3
+        assert {s["predicted_class"] for s in selected[:3]} == {1, 2, 3}
+        assert [s["confusion_score"] for s in selected if s["predicted_class"] == 1] == [99, 98, 97]
         _assert_min_spacing(selected, 500.0)
+
+    @pytest.mark.parametrize("strategy", ["top_uncertainty", "stratified_uncertainty"])
+    def test_equal_scores_use_seed_instead_of_geographic_order(self, strategy):
+        pool = [dict(lon=110, lat=-8 + i / 100, predicted_class=1, confusion_score=99)
+                for i in range(12)]
+        def pick(items, seed):
+            return select_spaced_candidates(items, n_samples=3, strategy=strategy, seed=seed)
+
+        assert pick(pool, 0) == pick(pool[::-1], 0)
+        assert len({pick(pool, seed)[0]["lat"] for seed in range(30)}) > 1
+        pool[-1]["confusion_score"] += .0001
+        assert pick(pool, 0)[0]["lat"] == pool[-1]["lat"]
+
+    def test_small_budget_rotates_across_all_classes(self):
+        pool = [dict(lon=110, lat=-8 + i / 100, predicted_class=i, confusion_score=99)
+                for i in range(1, 12)]
+        seen = set()
+        for seed in range(30):
+            selected = select_spaced_candidates(pool, n_samples=5, seed=seed)
+            assert len({s["predicted_class"] for s in selected}) == 5
+            seen.update(s["predicted_class"] for s in selected)
+        assert seen == set(range(1, 12))
 
     def test_zero_spacing_empty_and_malformed_candidates(self):
         assert select_spaced_candidates([], n_samples=10, min_distance_m=300.0) == []
@@ -169,6 +189,75 @@ class TestSuggestSampleSites:
 
         return _FakeFC, _FakeImg(inner), inner
 
+    @pytest.mark.parametrize("strategy", ["stratified_uncertainty", "top_uncertainty"])
+    @pytest.mark.parametrize("origin", [620985, 621000])
+    @patch("luma_ge.classification.ee")
+    def test_preserve_exact_grid_for_threshold_and_sampling(self, mock_ee, strategy, origin):
+        fc, image, inner = self._build_env(mock_ee, [])
+        mock_ee.FeatureCollection = fc
+        mock_ee.Projection = MagicMock
+        mock_ee.Reducer.percentile.return_value = MagicMock()
+        grid = MagicMock()
+        grid.getInfo.return_value = {
+            "crs": "EPSG:32751", "transform": [30, 0, origin, 0, -30, 9156115],
+        }
+        grid.nominalScale.return_value.getInfo.return_value = 30
+        frame = Generate_LULC().suggest_sample_sites(
+            image, image, "region", strategy=strategy, analysis_projection=grid,
+        )
+        reduction = inner.reduceRegion.call_args.kwargs
+        assert reduction["reducer"] is mock_ee.Reducer.percentile.return_value.unweighted.return_value
+        assert reduction["crs"] is grid
+        assert reduction["bestEffort"] is False
+        sampler = inner.sample if strategy == "top_uncertainty" else inner.stratifiedSample
+        assert sampler.call_args.kwargs["projection"] is grid
+        assert "scale" not in sampler.call_args.kwargs
+        assert "scale" not in reduction
+        assert frame.attrs["analysis_grid"] == grid.getInfo.return_value
+
+    @patch("luma_ge.classification.ee")
+    def test_reference_filters_and_shortfall(self, mock_ee):
+        features = [{"geometry": {"coordinates": [110, -7]},
+                     "properties": {"predicted_class": 1, "confusion_score": 98}}]
+        fc, image, inner = self._build_env(mock_ee, features)
+        mock_ee.FeatureCollection = fc
+        train, test = fc(), fc()
+        ge = Generate_LULC()
+        with patch.object(ge, "_exclude_sites", side_effect=lambda m, *_: m) as exclude:
+            df = ge.suggest_sample_sites(
+                image, image, "region", n_samples=3, confusion_threshold=70,
+                target_classes=[1, 2], existing_training_sites=train, validation_sites=test,
+                min_distance_training_m=100, min_distance_validation_m=500,
+            )
+        assert [c.args[1:] for c in exclude.call_args_list] == [(train, 100, True), (test, 500, True)]
+        inner.stratifiedSample.assert_called_once()
+        assert df.attrs["sampling_report"] == {
+            "requested": 3, "selected": 1, "shortfall": 2, "missing_target_classes": [2],
+        }
+
+    @patch("luma_ge.classification.ee")
+    def test_missing_reference_geometry_and_invalid_radius(self, mock_ee):
+        fc, image, _ = self._build_env(mock_ee, [])
+        mock_ee.FeatureCollection = fc
+        ge = Generate_LULC()
+        for radius in (-1, float("nan"), float("inf"), 100):
+            with pytest.raises(ValueError, match="validation_sites"):
+                ge.suggest_sample_sites(image, image, "region", min_distance_validation_m=radius)
+        mock_ee.List.return_value.getInfo.return_value = [2, 1]
+        with pytest.raises(ValueError, match="keep_geometries"):
+            ge._exclude_sites(image, MagicMock(), 0, True)
+
+    @patch("luma_ge.classification.ee")
+    def test_zero_radius_still_excludes_occupied_pixels(self, mock_ee):
+        mask, sites = MagicMock(), MagicMock()
+        mock_ee.List.return_value.getInfo.return_value = [1, 1]
+        Generate_LULC._exclude_sites(mask, sites, 0, True)
+        mock_ee.Image.constant.return_value.byte.return_value.paint.assert_called_once_with(sites, 1)
+        sites.distance.assert_not_called()
+        Generate_LULC._exclude_sites(mask, sites, 100, False)
+        sites.distance.assert_called_once_with(searchRadius=100, maxError=0.1)
+        sites.distance.return_value.lt.return_value.unmask.assert_called_once_with(0)
+
     @patch("luma_ge.classification.ee")
     def test_stratified_with_threshold_runner_up_and_scheme_names(self, mock_ee):
         features = [
@@ -222,9 +311,11 @@ class TestSuggestSampleSites:
         assert gdf.crs.to_string() == "EPSG:4326"
         assert list(gdf.columns) == self.EXPECTED_COLS
         assert len(gdf) == 3
-        assert gdf["predicted_class_name"].tolist() == ["Forest", "Shrubland", "Forest"]
-        assert gdf["runner_up_class_name"].tolist() == ["Shrubland", "Forest", "Cropland"]
-        assert gdf["confusion_score"].tolist() == [92.4, 78.1, 85.0]
+        assert set(gdf.iloc[:2]["predicted_class_name"]) == {"Forest", "Shrubland"}
+        by_score = gdf.sort_values("confusion_score", ascending=False)
+        assert by_score["predicted_class_name"].tolist() == ["Forest", "Forest", "Shrubland"]
+        assert by_score["runner_up_class_name"].tolist() == ["Shrubland", "Cropland", "Forest"]
+        assert by_score["confusion_score"].tolist() == [92.4, 85.0, 78.1]
         assert gdf["priority_rank"].tolist() == [1, 2, 3]
 
     @patch("luma_ge.classification.ee")
@@ -288,6 +379,7 @@ class TestSuggestSampleSites:
             return_ee=True,
         )
         assert isinstance(empty_gdf, gpd.GeoDataFrame)
+        assert empty_gdf.attrs["sampling_report"]["shortfall"] == 30
         assert empty_gdf.empty
         assert list(empty_gdf.columns) == self.EXPECTED_COLS
         assert empty_gdf.crs.to_string() == "EPSG:4326"

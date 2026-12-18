@@ -409,6 +409,20 @@ class TestSoftClassificationUncertaintyContracts:
         return train_fc, predictor_img, mock_trained
 
     @patch("luma_ge.classification.ee")
+    def test_optional_rank_preserves_sub_integer_differences(self, mock_ee):
+        train, image, _ = self._build_mock_training_setup(mock_ee)
+        image.classify.return_value = _FakeEEImage({
+            "a": [[.501, .502, .50]], "b": [[.499, .498, .50]], "c": [[0, 0, 0]],
+        })
+        result, info = Generate_LULC().soft_classification(
+            train, "class", image, mode="multiprobability", return_model=True,
+            include_uncertainty=True, include_ranking=True,
+        )
+        assert "confusion_rank" in info["uncertainty_bands"]
+        assert result.bands["confusion"].tolist() == [[100, 100, 100]]
+        np.testing.assert_allclose(result.bands["confusion_rank"], [[99.8, 99.6, 100]])
+
+    @patch("luma_ge.classification.ee")
     def test_rounding_and_large_scale(self, mock_ee):
         _, image, model = self._build_mock_training_setup(mock_ee)
         image.classify.return_value = _FakeEEImage({
@@ -674,6 +688,15 @@ class TestSummarizeClassConfusion:
         assert reduce_kwargs["bestEffort"] is True
         assert reduce_kwargs["tileScale"] == 8
         assert reduce_kwargs["maxPixels"] == 5e8
+
+        mock_ee.Projection = MagicMock
+        grid = MagicMock()
+        lulc.summarize_class_confusion(img, img, _FakeFC(), analysis_projection=grid)
+        explicit = combined_img.reduceRegion.call_args.kwargs
+        mock_ee.Reducer.mean.return_value.unweighted.assert_called_once_with()
+        assert explicit["crs"] is grid
+        assert "scale" not in explicit
+        assert explicit["bestEffort"] is False
 
         # Sorted descending by mean_confusion
         assert summary == [
